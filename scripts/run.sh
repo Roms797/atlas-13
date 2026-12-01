@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Lancé par GitHub Actions : calcule les données, chiffre le site, publie l'état (comptages seulement).
+# Chaque lundi matin, et à chaque modification de scripts/ ou site/.
 set -uo pipefail
 mkdir -p reports cache
 echo "Démarrage : $(date -u +%FT%TZ)" > reports/derniere-execution.txt
