@@ -205,8 +205,12 @@ def save_cache(name, data):
     os.makedirs(CACHE_DIR, exist_ok=True); json.dump(data, open(os.path.join(CACHE_DIR, name), "w"), separators=(",", ":"))
 
 GERANTS = {}
+GERANTS_CACHE = {}   # siren -> {"d": date de consultation, "v": résultat}, conservé d'un passage à l'autre
 def gerant(siren):
     if siren in GERANTS: return GERANTS[siren]
+    c = GERANTS_CACHE.get(siren)
+    if c and c.get("d", "") >= (TODAY - dt.timedelta(days=90)).isoformat():
+        GERANTS[siren] = c.get("v"); return GERANTS[siren]
     out = None
     for attempt in range(4):
         try:
@@ -229,7 +233,10 @@ def gerant(siren):
         except Exception:
             time.sleep(2)
     time.sleep(0.16)
-    GERANTS[siren] = out; return out
+    GERANTS[siren] = out
+    if out is not None: GERANTS_CACHE[siren] = {"d": TODAY.isoformat(), "v": out}
+    gerant.api_calls = getattr(gerant, "api_calls", 0) + 1
+    return out
 
 # ---------------------------------------------------------------- 5. BODACC
 BODACC = "https://bodacc-datadila.opendatasoft.com/api/explore/v2.1/catalog/datasets/annonces-commerciales"
@@ -254,8 +261,9 @@ def extract_mandataire(text):
     for rx in MANDATAIRE_RES:
         m = rx.search(t)
         if m:
-            s = re.split(r"\s*(?:\.\s|,\s*(?:et |les d[ée]clarations|date de cessation|a d[ée]sign|avec|pour|en remplacement))", m.group(1), maxsplit=1, flags=re.I)[0]
-            return s.strip(" ,.")[:160]
+            s = re.split(r"\s*(?:les d[ée]clarations|nature de la proc[ée]dure|date de cessation|a d[ée]sign|en remplacement)", m.group(1), maxsplit=1, flags=re.I)[0]
+            s = re.split(r"\.(?=\s+[A-Z]|[A-Z][a-z])|,\s*(?:avec|pour)\s", s, maxsplit=1)[0]
+            return s.strip(" ,.;")[:180]
     return ""
 
 def bodacc_all(years=5):
@@ -389,10 +397,13 @@ def build_vacants(e, pm, dvf1, dvf2, liq):
             "nb_fermetures": int(len(sub)), "proprietaires": own1.get(k) or own2.get(k2) or [], "dvf": dvf1.get(k) or dvf2.get(k2)})
     sci = sorted({o["siren"] for v in out for o in v["proprietaires"][:2] if o["type"] == "SCI" and o.get("siren")})
     log(f"Vacants probables : {len(out):,} ; propriétaire société identifié : {sum(1 for v in out if v['proprietaires']):,} ; SCI : {len(sci):,} ; ancien occupant en procédure : {sum(1 for v in out if v['procedure']):,}")
-    t = time.time()
-    for s in sci[:2500]:
-        gerant(s)
+    GERANTS_CACHE.update(load_cache("gerants.json"))
+    t, done = time.time(), 0
+    for s in sci[:4000]:
+        gerant(s); done += 1
         if time.time() - t > 15 * 60: break
+    save_cache("gerants.json", GERANTS_CACHE)
+    log(f"Gérants de SCI : {done:,} sur {len(sci):,} traités ({getattr(gerant, 'api_calls', 0):,} interrogés cette fois-ci, les autres déjà connus)")
     for v in out:
         for o in v["proprietaires"]:
             if o["type"] == "SCI" and GERANTS.get(o["siren"]):
