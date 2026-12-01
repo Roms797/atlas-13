@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Lancé par GitHub Actions : calcule les données, chiffre le site, publie l'état (comptages seulement).
+set -uo pipefail
+mkdir -p reports cache
+echo "Démarrage : $(date -u +%FT%TZ)" > reports/derniere-execution.txt
+pip install --quiet pandas requests duckdb pyproj pyarrow cryptography
+timeout 75m python scripts/pipeline.py
+echo "Code de sortie du moteur : $?" >> reports/derniere-execution.txt
+python scripts/build_site.py
+BUILD=$?
+echo "Code de sortie du site : $BUILD" >> reports/derniere-execution.txt
+echo "Fin : $(date -u +%FT%TZ)" >> reports/derniere-execution.txt
+
+git config user.name "atlas-bot"
+git config user.email "atlas-bot@users.noreply.github.com"
+git add reports
+git commit -m "État du moteur" || echo "rien à publier"
+git pull --rebase || true
+git push || echo "échec de la publication de l'état"
+exit $BUILD
