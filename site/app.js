@@ -64,14 +64,32 @@ const D = { vac:[], proc:[], permis:[], genere:"" };
 const F = { q:"", commune:"", ptype:"", age:"0", smin:"", smax:"", ferme:"", prio:"", act:"", proc:"", permis:"" };
 try { Object.assign(F, JSON.parse(store.get("atlas-filtres")||"{}")); } catch(e){}
 
+/* Surfaces des locaux : DPE tertiaires à l'adresse, sinon surface vendue à la même adresse exacte. */
+function surfaces(o){
+  const sl=o.surface_local;
+  if (sl && sl.locaux && sl.locaux.length) return sl.locaux.map(r=>r.m2);
+  if (o.dvf && o.dvf.surface && !o.dvf.approx) return [o.dvf.surface];
+  return [];
+}
+function surfOk(o){
+  if (F.smin==="" && F.smax==="") return true;
+  return surfaces(o).some(x => (F.smin===""||x>=+F.smin) && (F.smax===""||x<=+F.smax));
+}
+function surfText(o){
+  const sl=o.surface_local;
+  if (sl && sl.locaux && sl.locaux.length){
+    const parts=sl.locaux.map(r=>`${fmtNum(r.m2)} m²${r.activite?` (${r.activite.toLowerCase()})`:""}${r.date?`, DPE du ${fmtDate(r.date)}`:""}`);
+    return (sl.locaux.length>1?"Plusieurs locaux diagnostiqués : ":"")+parts.join(" ; ")+(sl.approx?" – adresse rapprochée, à vérifier":"");
+  }
+  if (o.dvf && o.dvf.surface && !o.dvf.approx) return `${fmtNum(o.dvf.surface)} m² (surface vendue le ${fmtDate(o.dvf.date)})`;
+  return "";
+}
 function vacOk(v){
   const p=v.proprietaires&&v.proprietaires[0];
   if (F.commune && titleCase(v.commune)!==F.commune) return false;
   if (F.ptype){ if(F.ptype==="__any"){ if(!p) return false; } else if(!p || p.type!==F.ptype) return false; }
   if (+F.age>0 && !(v.age_gerant>=+F.age)) return false;
-  const s=v.dvf&&v.dvf.surface;
-  if (F.smin!=="" && !(s>=+F.smin)) return false;
-  if (F.smax!=="" && !(s<=+F.smax)) return false;
+  if (!surfOk(v)) return false;
   if (F.ferme){ const lim=new Date(Date.now()-(+F.ferme)*30.4*864e5).toISOString().slice(0,10); if(!((v.dernier.fermeture||"")>=lim)) return false; }
   if (F.act && nafGroup(v.dernier.naf)!==F.act) return false;
   if (F.prio==="hi" && v.score<8) return false; if (F.prio==="mid" && v.score<5) return false;
@@ -84,7 +102,8 @@ function procOk(o){
   if (F.commune && titleCase(o.commune)!==F.commune) return false;
   if (F.proc && procType(o.procedure)!==F.proc) return false;
   if (F.act && nafGroup(o.naf)!==F.act) return false;
-  if (F.ptype || +F.age>0 || F.smin!=="" || F.smax!=="" || F.ferme || F.prio || F.permis) return false;
+  if (F.ptype || +F.age>0 || F.ferme || F.prio || F.permis) return false;
+  if (!surfOk(o)) return false;
   if (F.q){ const hay=[o.nom,o.exploitant,o.adresse,o.commune,nafLabel(o.naf),o.mandataire].join(" ").toLowerCase(); if(!hay.includes(F.q.toLowerCase())) return false; }
   return true;
 }
@@ -129,7 +148,7 @@ function renderList(){
   $("#count").textContent = `${fmtNum(items.length)} résultat${items.length>1?"s":""}`;
   $("#list").innerHTML = shown.map(([k,o],i)=>{
     if (k==="vac"){ const p=o.proprietaires&&o.proprietaires[0];
-      return `<button class="item" type="button" data-i="${i}"><span class="dot" style="background:${vacColor(o)}"></span><b>${esc(titleCase(o.adresse))}</b>${o.age_gerant>=60?`<span class="age">${o.age_gerant} ans</span>`:"<span></span>"}<span class="s">${esc(titleCase(o.commune))} · ${esc(o.dernier.nom||nafLabel(o.dernier.naf))} · fermé ${fmtDate(o.dernier.fermeture)}${p?` · ${esc(p.nom)}`:""}</span></button>`; }
+      return `<button class="item" type="button" data-i="${i}"><span class="dot" style="background:${vacColor(o)}"></span><b>${esc(titleCase(o.adresse))}</b>${o.age_gerant>=60?`<span class="age">${o.age_gerant} ans</span>`:"<span></span>"}<span class="s">${esc(titleCase(o.commune))} · ${esc(o.dernier.nom||nafLabel(o.dernier.naf))} · fermé ${fmtDate(o.dernier.fermeture)}${surfaces(o).length?` · ${surfaces(o).map(fmtNum).join(" / ")} m²`:""}${p?` · ${esc(p.nom)}`:""}</span></button>`; }
     if (k==="proc") return `<button class="item" type="button" data-i="${i}"><span class="dot" style="background:#C0392B"></span><b>${esc(o.nom||o.exploitant)}</b><span></span><span class="s">${esc(titleCase(o.commune))} · ${esc(o.famille||"Procédure")} · ${fmtDate(o.date_jugement)}</span></button>`;
     return `<button class="item" type="button" data-i="${i}"><span class="dot" style="background:${o.non_sorti?"#E07B00":"#6D4AA3"}"></span><b>${esc(titleCase(o.adresse)||"Permis "+o.numero)}</b><span></span><span class="s">${esc(titleCase(o.commune))} · ${fmtNum(o.surf_commerce)} m² · ${o.non_sorti?"non sorti":esc(o.etat)}</span></button>`;
   }).join("") + (items.length>shown.length?`<div class="more">${fmtNum(items.length-shown.length)} autres : zoomez ou affinez les filtres.</div>`:"") + (!items.length?`<div class="more">Aucun résultat dans cette zone. Dézoomez ou élargissez les filtres.</div>`:"");
@@ -151,6 +170,7 @@ function vacFiche(v){
   return [`${titleCase(v.adresse)}, ${v.cp} ${titleCase(v.commune)}`,
     `Dernier occupant : ${d.nom||nafLabel(d.naf)} (${nafLabel(d.naf)}), fermé le ${fmtDate(d.fermeture)}`,
     p?`Propriétaire : ${p.nom} (${p.type})${p.siren?", SIREN "+p.siren:""}${g&&g.nom?`, gérant ${g.nom}${v.age_gerant?` (${v.age_gerant} ans)`:""}`:""}`:"Propriétaire : non identifié (particulier probable)",
+    surfText(v)?`Surface du local : ${surfText(v)}`:"",
     v.parcelle?`Parcelle : ${parcText(v.parcelle, v.commune)}`:"",
     v.dvf?`Dernière vente : ${fmtDate(v.dvf.date)}${v.dvf.prix?", "+fmtEur(v.dvf.prix):""}${v.dvf.surface?", "+fmtNum(v.dvf.surface)+" m²":""}`:"",
     v.procedure&&v.procedure.mandataire?`Mandataire judiciaire de l'ancien occupant : ${v.procedure.mandataire}`:""].filter(Boolean).join("\n");
@@ -170,7 +190,8 @@ function openDetail(kind, o){
       <div><span class="pill ${pc}">${pl}</span></div>
       <dl class="kv"><dt>Dernier occupant</dt><dd>${esc(d.nom||"Non renseigné")}</dd><dt>Activité</dt><dd>${esc(nafLabel(d.naf))}</dd><dt>Fermé le</dt><dd>${fmtDate(d.fermeture)}</dd>${d.ouverture?`<dt>Ouvert en</dt><dd>${esc(String(d.ouverture).slice(0,4))}</dd>`:""}${o.nb_fermetures>1?`<dt>Fermetures</dt><dd>${o.nb_fermetures} commerces à cette adresse</dd>`:""}
       ${o.parcelle?`<dt>Parcelle</dt><dd>${esc(parcText(o.parcelle,o.commune))}${o.parcelle.source==="cadastre"?' <span class="hint">(position, à vérifier)</span>':""}</dd>`:""}
-      ${o.dvf?`<dt>Dernière vente</dt><dd>${fmtDate(o.dvf.date)}${o.dvf.prix?` · ${fmtEur(o.dvf.prix)}`:""}${o.dvf.surface?` · ${fmtNum(o.dvf.surface)} m²`:""}</dd>`:""}</dl>
+      <dt>Surface du local</dt><dd>${esc(surfText(o)||"Inconnue (aucun DPE ni vente à cette adresse)")}</dd>
+      ${o.dvf?`<dt>Dernière vente</dt><dd>${fmtDate(o.dvf.date)}${o.dvf.prix?` · ${fmtEur(o.dvf.prix)}`:""}${o.dvf.surface?` · ${fmtNum(o.dvf.surface)} m² vendus`:""}${o.dvf.approx?' <span class="hint">(adresse rapprochée)</span>':""}</dd>`:""}</dl>
       ${owners}
       ${lq?`<div class="box"><span class="t">${lq.liquidation?"Ancien occupant liquidé":"Ancien occupant en procédure"}</span>${lq.mandataire?`<span>Mandataire : <b>${esc(lq.mandataire)}</b></span><span class="hint">Il a le bail dans son dossier et connaît donc le bailleur.</span>`:`<span>Mandataire non trouvé dans l'annonce.</span>`}<div class="links">${lk(safeUrl(lq.annonce_mandataire||lq.derniere_url),"Annonce BODACC")}</div></div>`:""}
       <div class="links">${lk(sv,"Street View")}${lk(gp,"Géoportail")}${lk(d.siret?L_.siret(d.siret):"","Ancien occupant")}${lk(L_.pappersImmo(),"Pappers Immobilier")}</div>
@@ -179,7 +200,7 @@ function openDetail(kind, o){
   } else if (kind==="proc"){
     h=`<div class="d-head"><div><h2>${esc(o.nom||o.exploitant)}</h2><div class="sub">${esc(addr)}</div></div><button class="btn sm x" type="button" data-close>Fermer</button></div>
     <div class="d-body"><div><span class="pill ${procCls(o.procedure)}">${esc(o.famille||"Procédure")}</span></div>
-      <dl class="kv"><dt>Jugement</dt><dd>${esc(o.procedure||"")}</dd><dt>Date</dt><dd>${fmtDate(o.date_jugement)}</dd><dt>Exploitant</dt><dd>${esc(o.exploitant||"")}</dd><dt>Activité</dt><dd>${esc(nafLabel(o.naf))}</dd>${o.mandataire?`<dt>Mandataire</dt><dd>${esc(o.mandataire)}</dd>`:""}${o.tribunal?`<dt>Tribunal</dt><dd>${esc(o.tribunal)}</dd>`:""}</dl>
+      <dl class="kv"><dt>Jugement</dt><dd>${esc(o.procedure||"")}</dd><dt>Date</dt><dd>${fmtDate(o.date_jugement)}</dd><dt>Exploitant</dt><dd>${esc(o.exploitant||"")}</dd><dt>Activité</dt><dd>${esc(nafLabel(o.naf))}</dd>${surfText(o)?`<dt>Surface du local</dt><dd>${esc(surfText(o))}</dd>`:""}${o.mandataire?`<dt>Mandataire</dt><dd>${esc(o.mandataire)}</dd>`:""}${o.tribunal?`<dt>Tribunal</dt><dd>${esc(o.tribunal)}</dd>`:""}</dl>
       <p class="hint" style="margin:0">Commerce encore ouvert : le local peut se libérer si l'activité s'arrête.</p>
       <div class="links">${lk(safeUrl(o.url),"Annonce BODACC")}${lk(sv,"Street View")}${lk(gp,"Géoportail")}${lk(L_.siret(o.siret),"Établissement")}</div>
       <div class="links"><button class="btn sm primary" type="button" data-copy>Copier la fiche</button>${lk(REPERAGES_URL,"Ouvrir les repérages")}</div></div>`;
@@ -248,6 +269,8 @@ function start(data){
   $("#f-commune").insertAdjacentHTML("beforeend", communes.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join(""));
   $("#f-ptype").insertAdjacentHTML("beforeend", PTYPES.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join(""));
   syncInputs();
+  const hint=document.querySelector("#f-reset + .hint");
+  if (hint) hint.textContent = "Les filtres s'appliquent à toutes les couches : un point sans l'information filtrée est masqué. Surface : celle du local, d'après les DPE tertiaires de l'ADEME, sinon la surface vendue à la même adresse ; pour les permis, la surface de commerce autorisée.";
   $("#meta").innerHTML = D.genere ? `Données du<br>${fmtDate(D.genere)}` : "";
   $("#login").hidden=true; $("#panel").hidden=false;
   if (window.innerWidth<760){ $("#panel").classList.add("collapsed"); $("#sheetToggle").textContent="Filtres et liste"; $("#sheetToggle").setAttribute("aria-expanded","false"); }
