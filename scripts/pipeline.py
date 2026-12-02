@@ -413,6 +413,9 @@ def build_vacants(e, pm, dvf1, dvf2, liq, dpe):
             "nb_fermetures": int(len(sub)), "proprietaires": own1.get(k) or own2.get(k2) or [],
             "dvf": dvf1.get(k) or ({**dvf2[k2], "approx": True} if k2 in dvf2 else None),
             "surface_local": surface_of(k, k2, dpe)})
+    log(f"Vacants avec la surface du local (DPE) : {sum(1 for v in out if v['surface_local'] and not v['surface_local']['approx']):,} à l'adresse exacte, "
+        f"{sum(1 for v in out if v['surface_local'] and v['surface_local']['approx']):,} par rapprochement approché ; "
+        f"avec la surface d'une vente à la même adresse : {sum(1 for v in out if v['dvf'] and v['dvf'].get('surface') and not v['dvf'].get('approx')):,}")
     sci = sorted({o["siren"] for v in out for o in v["proprietaires"][:2] if o["type"] == "SCI" and o.get("siren")})
     log(f"Vacants probables : {len(out):,} ; propriétaire société identifié : {sum(1 for v in out if v['proprietaires']):,} ; SCI : {len(sci):,} ; ancien occupant en procédure : {sum(1 for v in out if v['procedure']):,}")
     GERANTS_CACHE.update(load_cache("gerants.json"))
@@ -456,6 +459,7 @@ def build_procedures(e, liq, dpe, days=180):
                     "procedure": sv(a["nature"]) or sv(a["famille"]), "famille": sv(a["famille"]), "date_jugement": sv(a["date_jugement"]),
                     "tribunal": sv(a["tribunal"]), "url": sv(a["url"]), "mandataire": recent[r.siren]["mandataire"], "lat": lat, "lon": lon,
                     "surface_local": surface_of(r.k1, r.k2, dpe)})
+    log(f"Commerces en procédure avec la surface du local (DPE) : {sum(1 for o in out if o['surface_local']):,}")
     out.sort(key=lambda o: o["date_jugement"] or "", reverse=True)
     log(f"Commerces encore ouverts dont l'exploitant est en procédure (6 mois) : {len(out):,}")
     return out

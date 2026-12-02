@@ -18,10 +18,11 @@ def _json(P, url, **params):
         return None
 
 def _fields(P, api):
+    """(identifiant réel du jeu, liste des champs) ; un même jeu peut avoir un alias et un identifiant technique."""
     meta = _json(P, api)
     if isinstance(meta, dict) and isinstance(meta.get("schema"), list):
-        return [f.get("key") for f in meta["schema"] if f.get("key")]
-    return []
+        return meta.get("id") or api, [f.get("key") for f in meta["schema"] if f.get("key")]
+    return None, []
 
 def _datasets(P):
     """Identifiants des jeux DPE tertiaires : candidats connus + recherche dans le catalogue de l'ADEME."""
@@ -50,7 +51,7 @@ def _read(P, api, fields):
          "date": _pick(fields, r"^date_etablissement_dpe$", r"date_etablissement")}
     inseef = [f for f in ("code_insee_ban", "code_insee_commune_actualise", "code_insee_commune", "code_insee") if f in fields]
     surfs = [f for f in ("surface_utile", "surface_commerciale_contractuelle", "surface_thermique_lot", "shon") if f in fields]
-    surfs += [f for f in fields if re.search(r"^surface_(utile|tertiaire|totale|chauffee|shab|plancher)", f) and f not in surfs]
+    surfs += [f for f in fields if re.search(r"^surface_(utile|tertiaire|totale|chauffee|shab)", f) and f not in surfs]
     k["insee"] = inseef
     P.log(f"DPE {api.rsplit('/', 1)[-1]} : champs retenus {json.dumps(k)} ; surfaces {surfs}")
     if not surfs or not (k["adr"] or k["rue"]): return k, surfs, []
@@ -69,10 +70,12 @@ def dpe_tertiaire(e, P):
     sv = lambda x: P.sv(str(x)) if x is not None else ""
     cp_insee = e.dropna(subset=["cp", "insee"]).groupby("cp")["insee"].agg(lambda s: s.mode().iat[0]).to_dict()
     by1, by2, lus, stats = {}, {}, 0, {"retenus": 0, "sans_surface": 0, "sans_adresse": 0}
+    deja = set()
     for ds in _datasets(P):
         api = f"{BASE}/{ds}"
-        fields = _fields(P, api)
-        if not fields: continue
+        real, fields = _fields(P, api)
+        if not fields or real in deja: continue
+        deja.add(real)
         k, surfs, rows = _read(P, api, fields)
         lus += len(rows)
         for row in rows:
