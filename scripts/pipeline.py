@@ -195,6 +195,66 @@ def dvf():
     by2 = {k: rec(r) for k, r in d.dropna(subset=["k2"]).groupby("k2").tail(1).set_index("k2").iterrows()}
     return by1, by2
 
+# ---------------------------------------------------------------- 3 bis. Surface des locaux : DPE tertiaires (ADEME)
+DPE_API = "https://data.ademe.fr/data-fair/api/v1/datasets/dpe-v2-tertiaire-2"
+
+def dpe_tertiaire(e):
+    """Surface utile des locaux tertiaires ayant fait l'objet d'un DPE depuis juillet 2021, indexée par adresse."""
+    sch = S.get(DPE_API + "/schema", timeout=60).json()
+    fields = [f["key"] for f in (sch if isinstance(sch, list) else sch.get("fields", []))]
+    log("Champs du DPE tertiaire : " + ", ".join(fields))
+    def pick(*pats):
+        for p in pats:
+            for k in fields:
+                if re.search(p, k, re.I): return k
+        return None
+    k = {"dep": pick(r"^code_departement_ban$", r"code_departement"), "cp": pick(r"^code_postal_ban$", r"code_postal"),
+         "insee": pick(r"^code_insee_ban$", r"code_insee"), "num": pick(r"^numero_voie_ban$", r"numero_voie"),
+         "rue": pick(r"^nom_rue_ban$", r"nom_rue"), "adr": pick(r"^adresse_ban$", r"adresse_brut", r"^adresse"),
+         "surf": pick(r"surface_utile", r"surface_(totale|tertiaire)", r"surface"),
+         "act": pick(r"secteur_activite", r"activite", r"categorie_erp", r"usage"), "date": pick(r"date_etablissement", r"^date_")}
+    log("Champs retenus : " + json.dumps(k))
+    if not k["surf"] or not (k["adr"] or k["rue"]): raise RuntimeError("champs adresse ou surface introuvables")
+    sel = ",".join(v for v in k.values() if v)
+    qs = f'{k["dep"]}:"{DEP}"' if k["dep"] else f'{k["cp"]}:{DEP}*'
+    url, params, rows = DPE_API + "/lines", {"qs": qs, "size": 10000, "select": sel}, []
+    while url and len(rows) < 400_000:
+        r = S.get(url, params=params, timeout=300); r.raise_for_status(); j = r.json()
+        rows += j.get("results") or []
+        url, params = j.get("next"), None
+    log(f"DPE tertiaires dans le {DEP} : {len(rows):,}")
+    cp_insee = e.dropna(subset=["cp", "insee"]).groupby("cp")["insee"].agg(lambda s: s.mode().iat[0]).to_dict()
+    by1, by2 = {}, {}
+    for row in rows:
+        try: m2 = float(str(row.get(k["surf"]) or "").replace(",", "."))
+        except ValueError: continue
+        if not (5 <= m2 <= 50000): continue
+        num, rue = sv(str(row.get(k["num"]) or "")) if k["num"] else "", sv(row.get(k["rue"])) if k["rue"] else ""
+        if not (num and rue):
+            m = re.match(r"\s*(\d+)\s*(?:bis|ter|b|t)?\s+(.+?)(?:\s+\d{5}\s+.*)?$", sv(row.get(k["adr"])), re.I)
+            if not m: continue
+            num, rue = m.group(1), m.group(2)
+        insee = sv(str(row.get(k["insee"]) or "")) if k["insee"] else ""
+        insee = insee or cp_insee.get(sv(str(row.get(k["cp"]) or "")), "")
+        k1, k2 = keys(insee, num, rue)
+        if not k1: continue
+        rec = {"m2": round(m2), "date": sv(str(row.get(k["date"]) or ""))[:10], "activite": sv(str(row.get(k["act"]) or "")) if k["act"] else ""}
+        by1.setdefault(k1, []).append(rec); by2.setdefault(k2, []).append(rec)
+    log(f"Adresses du {DEP} avec au moins une surface de local connue par DPE : {len(by1):,}")
+    return by1, by2
+
+def surface_of(k1, k2, dpe):
+    """Surfaces des locaux diagnostiqués à cette adresse (rapprochement exact, sinon approché)."""
+    by1, by2 = dpe
+    recs, approx = by1.get(k1), False
+    if not recs and k2 in by2: recs, approx = by2[k2], True
+    if not recs: return None
+    recs = sorted(recs, key=lambda r: r["date"], reverse=True)
+    seen, uniq = set(), []
+    for r in recs:
+        if r["m2"] not in seen: seen.add(r["m2"]); uniq.append(r)
+    return {"locaux": uniq[:6], "approx": approx, "source": "DPE"}
+
 # ---------------------------------------------------------------- 4. Dirigeants des SCI
 CACHE_DIR = "cache"
 def load_cache(name):
@@ -374,7 +434,7 @@ def fmt_adresse(r):
     parts = [sv(r.get(c)) for c in ("num", "ind", "typevoie", "voie")]
     return re.sub(r"\s+", " ", " ".join(p for p in parts if p)).strip()
 
-def build_vacants(e, pm, dvf1, dvf2, liq):
+def build_vacants(e, pm, dvf1, dvf2, liq, dpe):
     since = (TODAY - dt.timedelta(days=365 * 4)).isoformat()
     e = e[e["k1"].notna()]
     occ1 = set(e.loc[e["is_occ"], "k1"])
@@ -394,7 +454,9 @@ def build_vacants(e, pm, dvf1, dvf2, liq):
                         "naf": sv(last.get("naf")), "siret": sv(last.get("siret")), "fermeture": sv(last.get("date_debut")), "ouverture": sv(last.get("creation"))},
             "procedure": ({"liquidation": lq["liquidation"], "mandataire": lq["mandataire"], "annonce_mandataire": lq["annonce_mandataire"],
                            "derniere_date": lq["derniere"]["date"], "derniere_url": lq["derniere"]["url"]} if lq else None),
-            "nb_fermetures": int(len(sub)), "proprietaires": own1.get(k) or own2.get(k2) or [], "dvf": dvf1.get(k) or dvf2.get(k2)})
+            "nb_fermetures": int(len(sub)), "proprietaires": own1.get(k) or own2.get(k2) or [],
+            "dvf": dvf1.get(k) or ({**dvf2[k2], "approx": True} if k2 in dvf2 else None),
+            "surface_local": surface_of(k, k2, dpe)})
     sci = sorted({o["siren"] for v in out for o in v["proprietaires"][:2] if o["type"] == "SCI" and o.get("siren")})
     log(f"Vacants probables : {len(out):,} ; propriétaire société identifié : {sum(1 for v in out if v['proprietaires']):,} ; SCI : {len(sci):,} ; ancien occupant en procédure : {sum(1 for v in out if v['procedure']):,}")
     GERANTS_CACHE.update(load_cache("gerants.json"))
@@ -425,7 +487,7 @@ def build_vacants(e, pm, dvf1, dvf2, liq):
     out.sort(key=lambda v: v["score"], reverse=True)
     return out
 
-def build_procedures(e, liq, days=180):
+def build_procedures(e, liq, dpe, days=180):
     since = (TODAY - dt.timedelta(days=days)).isoformat()
     recent = {s: v for s, v in liq.items() if (v["derniere"]["date"] or "") >= since}
     act = e[(e["etat"] == "A") & e["is_com"] & e["siren"].isin(recent.keys())]
@@ -436,7 +498,8 @@ def build_procedures(e, liq, days=180):
         out.append({"siret": sv(r.siret), "siren": sv(r.siren), "nom": sv(r.enseigne) or sv(r.denom_usuelle) or sv(a["nom"]),
                     "exploitant": sv(a["nom"]), "naf": sv(r.naf), "adresse": fmt_adresse(r._asdict()), "cp": sv(r.cp), "commune": sv(r.commune),
                     "procedure": sv(a["nature"]) or sv(a["famille"]), "famille": sv(a["famille"]), "date_jugement": sv(a["date_jugement"]),
-                    "tribunal": sv(a["tribunal"]), "url": sv(a["url"]), "mandataire": recent[r.siren]["mandataire"], "lat": lat, "lon": lon})
+                    "tribunal": sv(a["tribunal"]), "url": sv(a["url"]), "mandataire": recent[r.siren]["mandataire"], "lat": lat, "lon": lon,
+                    "surface_local": surface_of(r.k1, r.k2, dpe)})
     out.sort(key=lambda o: o["date_jugement"] or "", reverse=True)
     log(f"Commerces encore ouverts dont l'exploitant est en procédure (6 mois) : {len(out):,}")
     return out
@@ -458,11 +521,12 @@ if __name__ == "__main__":
     e = step("sirene", sirene)
     pm = step("locaux", locaux_pm)
     d = step("dvf", dvf) or ({}, {})
+    dpe = (step("dpe", dpe_tertiaire, e) if e is not None else None) or ({}, {})
     if e is not None:
-        procs = step("procedures", build_procedures, e, liq)
+        procs = step("procedures", build_procedures, e, liq, dpe)
         if procs is not None: write("procedures.json", procs)
     if e is not None and pm is not None:
-        vac = step("vacants", build_vacants, e, pm, d[0], d[1], liq)
+        vac = step("vacants", build_vacants, e, pm, d[0], d[1], liq, dpe)
         if vac is not None:
             vac = step("parcelles", add_parcelles, vac) or vac
             write("vacants.json", vac)
