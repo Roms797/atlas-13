@@ -195,53 +195,9 @@ def dvf():
     by2 = {k: rec(r) for k, r in d.dropna(subset=["k2"]).groupby("k2").tail(1).set_index("k2").iterrows()}
     return by1, by2
 
-# ---------------------------------------------------------------- 3 bis. Surface des locaux : DPE tertiaires (ADEME)
-DPE_API = "https://data.ademe.fr/data-fair/api/v1/datasets/dpe-v2-tertiaire-2"
-
-def dpe_tertiaire(e):
-    """Surface utile des locaux tertiaires ayant fait l'objet d'un DPE depuis juillet 2021, indexée par adresse."""
-    sch = S.get(DPE_API + "/schema", timeout=60).json()
-    fields = [f["key"] for f in (sch if isinstance(sch, list) else sch.get("fields", []))]
-    log("Champs du DPE tertiaire : " + ", ".join(fields))
-    def pick(*pats):
-        for p in pats:
-            for k in fields:
-                if re.search(p, k, re.I): return k
-        return None
-    k = {"dep": pick(r"^code_departement_ban$", r"code_departement"), "cp": pick(r"^code_postal_ban$", r"code_postal"),
-         "insee": pick(r"^code_insee_ban$", r"code_insee"), "num": pick(r"^numero_voie_ban$", r"numero_voie"),
-         "rue": pick(r"^nom_rue_ban$", r"nom_rue"), "adr": pick(r"^adresse_ban$", r"adresse_brut", r"^adresse"),
-         "surf": pick(r"surface_utile", r"surface_(totale|tertiaire)", r"surface"),
-         "act": pick(r"secteur_activite", r"activite", r"categorie_erp", r"usage"), "date": pick(r"date_etablissement", r"^date_")}
-    log("Champs retenus : " + json.dumps(k))
-    if not k["surf"] or not (k["adr"] or k["rue"]): raise RuntimeError("champs adresse ou surface introuvables")
-    sel = ",".join(v for v in k.values() if v)
-    qs = f'{k["dep"]}:"{DEP}"' if k["dep"] else f'{k["cp"]}:{DEP}*'
-    url, params, rows = DPE_API + "/lines", {"qs": qs, "size": 10000, "select": sel}, []
-    while url and len(rows) < 400_000:
-        r = S.get(url, params=params, timeout=300); r.raise_for_status(); j = r.json()
-        rows += j.get("results") or []
-        url, params = j.get("next"), None
-    log(f"DPE tertiaires dans le {DEP} : {len(rows):,}")
-    cp_insee = e.dropna(subset=["cp", "insee"]).groupby("cp")["insee"].agg(lambda s: s.mode().iat[0]).to_dict()
-    by1, by2 = {}, {}
-    for row in rows:
-        try: m2 = float(str(row.get(k["surf"]) or "").replace(",", "."))
-        except ValueError: continue
-        if not (5 <= m2 <= 50000): continue
-        num, rue = sv(str(row.get(k["num"]) or "")) if k["num"] else "", sv(row.get(k["rue"])) if k["rue"] else ""
-        if not (num and rue):
-            m = re.match(r"\s*(\d+)\s*(?:bis|ter|b|t)?\s+(.+?)(?:\s+\d{5}\s+.*)?$", sv(row.get(k["adr"])), re.I)
-            if not m: continue
-            num, rue = m.group(1), m.group(2)
-        insee = sv(str(row.get(k["insee"]) or "")) if k["insee"] else ""
-        insee = insee or cp_insee.get(sv(str(row.get(k["cp"]) or "")), "")
-        k1, k2 = keys(insee, num, rue)
-        if not k1: continue
-        rec = {"m2": round(m2), "date": sv(str(row.get(k["date"]) or ""))[:10], "activite": sv(str(row.get(k["act"]) or "")) if k["act"] else ""}
-        by1.setdefault(k1, []).append(rec); by2.setdefault(k2, []).append(rec)
-    log(f"Adresses du {DEP} avec au moins une surface de local connue par DPE : {len(by1):,}")
-    return by1, by2
+# ---------------------------------------------------------------- 3 bis. Surface des locaux : DPE tertiaires (ADEME), voir scripts/dpe.py
+import sys
+import dpe as dpe_mod
 
 def surface_of(k1, k2, dpe):
     """Surfaces des locaux diagnostiqués à cette adresse (rapprochement exact, sinon approché)."""
@@ -521,7 +477,7 @@ if __name__ == "__main__":
     e = step("sirene", sirene)
     pm = step("locaux", locaux_pm)
     d = step("dvf", dvf) or ({}, {})
-    dpe = (step("dpe", dpe_tertiaire, e) if e is not None else None) or ({}, {})
+    dpe = (step("dpe", dpe_mod.dpe_tertiaire, e, sys.modules[__name__]) if e is not None else None) or ({}, {})
     if e is not None:
         procs = step("procedures", build_procedures, e, liq, dpe)
         if procs is not None: write("procedures.json", procs)
