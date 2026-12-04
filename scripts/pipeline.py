@@ -264,7 +264,7 @@ def parse_annonce(a):
         except Exception: j = {}
     reg = a.get("registre") or []
     if isinstance(reg, str): reg = [reg]
-    return {"siren": re.sub(r"\D", "", reg[0]) if reg else "", "date": a.get("dateparution"), "famille": j.get("famille"),
+    return {"siren": re.sub(r"\D", "", reg[0])[:9] if reg else "", "date": a.get("dateparution"), "famille": j.get("famille"),
             "nature": j.get("nature"), "date_jugement": j.get("date"), "complement": j.get("complementJugement") or "",
             "nom": a.get("commercant"), "tribunal": a.get("tribunal"), "url": a.get("url_complete")}
 
@@ -282,23 +282,49 @@ def extract_mandataire(text):
             return s.strip(" ,.;")[:180]
     return ""
 
+def aggregate_annonces(rows, by=None):
+    """Regroupe les annonces par SIREN : dernière annonce, liquidation, mandataire."""
+    by = {} if by is None else by
+    for a in sorted(rows, key=lambda a: a["date"] or ""):
+        if not a["siren"]: continue
+        cur = by.setdefault(a["siren"], {"liquidation": False, "derniere": None, "mandataire": "", "annonce_mandataire": None})
+        if re.search(r"liquidation", f"{a['nature'] or ''} {a['famille'] or ''}", re.I): cur["liquidation"] = True
+        if cur["derniere"] is None or (a["date"] or "") >= (cur["derniere"]["date"] or ""): cur["derniere"] = a
+        m = extract_mandataire(a["complement"])
+        if m: cur["mandataire"] = m; cur["annonce_mandataire"] = a["url"]
+    return by
+
 def bodacc_all(years=5):
     since = (TODAY - dt.timedelta(days=365 * years)).isoformat()
     r = S.get(BODACC + "/exports/json", params={
         "where": f'numerodepartement="{DEP}" and familleavis="collective" and dateparution >= date\'{since}\'',
         "select": "registre,dateparution,jugement,url_complete,tribunal,commercant"}, timeout=600)
     r.raise_for_status()
-    rows = sorted((parse_annonce(a) for a in r.json()), key=lambda a: a["date"] or "")
-    by = {}
-    for a in rows:
-        if not a["siren"]: continue
-        cur = by.setdefault(a["siren"], {"liquidation": False, "derniere": None, "mandataire": "", "annonce_mandataire": None})
-        if re.search(r"liquidation", f"{a['nature'] or ''} {a['famille'] or ''}", re.I): cur["liquidation"] = True
-        cur["derniere"] = a
-        m = extract_mandataire(a["complement"])
-        if m: cur["mandataire"] = m; cur["annonce_mandataire"] = a["url"]
+    rows = [parse_annonce(a) for a in r.json()]
+    by = aggregate_annonces(rows)
     log(f"BODACC sur {years} ans : {len(rows):,} annonces, {len(by):,} entreprises, mandataire trouvé pour {sum(1 for v in by.values() if v['mandataire']):,}")
     return by
+
+def bodacc_national(sirens, months=18):
+    """Procédures publiées hors du département (siège ailleurs : chaînes, enseignes nationales),
+    gardées seulement pour les entreprises qui ont un commerce ouvert dans le département."""
+    import csv
+    csv.field_size_limit(10_000_000)
+    since = (TODAY - dt.timedelta(days=30 * months)).isoformat()
+    t, lus, rows = time.time(), 0, []
+    with S.get(BODACC + "/exports/csv", stream=True, timeout=1200, params={
+            "where": f'familleavis="collective" and numerodepartement!="{DEP}" and dateparution >= date\'{since}\'',
+            "select": "registre,dateparution,jugement,url_complete,tribunal,commercant,numerodepartement", "delimiter": ";"}) as r:
+        r.raise_for_status(); r.raw.decode_content = True
+        for a in csv.DictReader(io.TextIOWrapper(r.raw, encoding="utf-8-sig", newline=""), delimiter=";"):
+            lus += 1
+            sir = re.sub(r"\D", "", a.get("registre") or "")[:9]
+            if sir in sirens:
+                p = parse_annonce(a); p["dep_annonce"] = a.get("numerodepartement") or ""; rows.append(p)
+    log(f"BODACC national ({months} mois, hors {DEP}) : {lus:,} annonces lues en {time.time()-t:.0f} s ; "
+        f"{len(rows):,} concernent {len({a['siren'] for a in rows}):,} entreprises ayant un commerce ouvert dans le {DEP} "
+        f"(exemples : {', '.join(sorted({a['nom'] or '' for a in rows})[:12])})")
+    return rows
 
 # ---------------------------------------------------------------- 6. Sitadel + géocodage BAN
 def geocode_ban(df, cols):
@@ -479,6 +505,10 @@ if __name__ == "__main__":
     if permis is not None: write("permis.json", permis)
     liq = step("bodacc", bodacc_all) or {}
     e = step("sirene", sirene)
+    if e is not None:
+        ouverts = set(e.loc[(e["etat"] == "A") & e["is_com"], "siren"].dropna())
+        nat = step("bodacc_national", bodacc_national, ouverts)
+        if nat: aggregate_annonces(nat, liq)
     pm = step("locaux", locaux_pm)
     d = step("dvf", dvf) or ({}, {})
     dpe = (step("dpe", dpe_mod.dpe_tertiaire, e, sys.modules[__name__]) if e is not None else None) or ({}, {})
