@@ -16,7 +16,7 @@ const store = { get(k){ try{ return localStorage.getItem(k); }catch(e){ return n
 /* ---------- Référentiels ---------- */
 const NAF = {"47.11":"Supérette, alimentation générale","47.19":"Bazar, magasin non spécialisé","47.21":"Primeur","47.22":"Boucherie","47.23":"Poissonnerie","47.24":"Boulangerie, pâtisserie","47.25":"Cave, boissons","47.26":"Tabac","47.29":"Épicerie spécialisée","47.30":"Station-service","47.41":"Informatique","47.42":"Téléphonie","47.43":"Audio, vidéo","47.51":"Textiles","47.52":"Bricolage, quincaillerie","47.53":"Tapis, papiers peints","47.54":"Électroménager","47.59":"Meubles, décoration","47.61":"Librairie","47.62":"Presse, papeterie","47.63":"Musique, vidéo","47.64":"Articles de sport","47.65":"Jouets","47.71":"Habillement","47.72":"Chaussures, maroquinerie","47.73":"Pharmacie","47.74":"Orthopédie, médical","47.75":"Parfumerie, cosmétiques","47.76":"Fleurs, jardinerie, animalerie","47.77":"Horlogerie, bijouterie","47.78":"Optique, autres commerces","47.79":"Occasion, brocante","47.81":"Commerce alimentaire sur marché","56.10A":"Restaurant","56.10B":"Cafétéria","56.10C":"Restauration rapide","56.30":"Bar, café","96.02A":"Coiffure","96.02B":"Institut de beauté","96.04":"Bien-être, spa","96.09":"Autres services à la personne","95.21":"Réparation électronique","95.22":"Réparation électroménager","95.23":"Cordonnerie","95.24":"Réparation de meubles","95.25":"Réparation horlogerie","95.29":"Retouches, réparations","77.21":"Location d'articles de loisirs","77.22":"Location de vidéos","77.29":"Location de biens","68.31":"Agence immobilière","79.11":"Agence de voyages","79.12":"Voyagiste","66.22":"Agence d'assurance","64.19":"Agence bancaire","45.11":"Vente automobile","45.32":"Pièces auto","74.20":"Photographe","86.23":"Cabinet dentaire","75.00":"Vétérinaire"};
 const nafLabel = c => { c=String(c||""); return NAF[c] || NAF[c.slice(0,6)] || NAF[c.slice(0,5)] || (c?"Activité "+c:"Activité inconnue"); };
-const nafGroup = c => { c=String(c||""); if(/^(47\.[12]|47\.81)/.test(c)) return "alim"; if(/^47\./.test(c)) return "nonalim"; if(/^56\./.test(c)) return "resto"; return "services"; };
+const nafGroup = c => { c=String(c||""); if(/^(47\.11|47\.2|47\.81)/.test(c)) return "alim"; if(/^47\./.test(c)) return "nonalim"; if(/^56\./.test(c)) return "resto"; return "services"; };
 const PTYPES = ["SCI familiale","SCI","Foncière / investisseur privé","Institutionnel (assureur, SCPI, OPCI…)","Collectivité / bailleur public","Bailleur social (HLM)","Société"];
 const prioOf = s => s>=8 ? ["hi","Priorité haute"] : s>=5 ? ["mid","Priorité moyenne"] : ["lo","Priorité basse"];
 const procType = p => { p=String(p||""); return /liquidation/i.test(p)?"lj":/redressement/i.test(p)?"rj":/sauvegarde/i.test(p)?"sauv":"autre"; };
@@ -61,6 +61,7 @@ let parcelLayer = null;
 
 /* ---------- Données ---------- */
 const D = { vac:[], proc:[], permis:[], genere:"" };
+const norm = t => String(t||"").normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/\s+/g," ").trim().toLowerCase();
 const F = { q:"", commune:"", ptype:"", age:"0", smin:"", smax:"", ferme:"", prio:"", act:"", proc:"", permis:"" };
 try { Object.assign(F, JSON.parse(store.get("atlas-filtres")||"{}")); } catch(e){}
 
@@ -95,7 +96,7 @@ function vacOk(v){
   if (F.prio==="hi" && v.score<8) return false; if (F.prio==="mid" && v.score<5) return false;
   if (F.proc){ const pr=v.procedure; if(!pr) return false; if(F.proc==="lj" ? !pr.liquidation : pr.liquidation) return false; }
   if (F.permis) return false;
-  if (F.q){ const hay=[v.adresse,v.commune,v.cp,v.dernier.nom,nafLabel(v.dernier.naf),...(v.proprietaires||[]).map(o=>o.nom+" "+(o.gerant&&o.gerant.nom||""))].join(" ").toLowerCase(); if(!hay.includes(F.q.toLowerCase())) return false; }
+  if (F.q){ const hay=[v.adresse,v.commune,v.cp,v.dernier.nom,nafLabel(v.dernier.naf),...(v.proprietaires||[]).map(o=>o.nom+" "+(o.gerant&&o.gerant.nom||""))].join(" "); if(!norm(hay).includes(norm(F.q))) return false; }
   return true;
 }
 function procOk(o){
@@ -104,7 +105,7 @@ function procOk(o){
   if (F.act && nafGroup(o.naf)!==F.act) return false;
   if (F.ptype || +F.age>0 || F.ferme || F.prio || F.permis) return false;
   if (!surfOk(o)) return false;
-  if (F.q){ const hay=[o.nom,o.exploitant,o.adresse,o.commune,nafLabel(o.naf),o.mandataire].join(" ").toLowerCase(); if(!hay.includes(F.q.toLowerCase())) return false; }
+  if (F.q){ const hay=[o.nom,o.exploitant,o.adresse,o.commune,nafLabel(o.naf),o.mandataire,o.tribunal].join(" "); if(!norm(hay).includes(norm(F.q))) return false; }
   return true;
 }
 function permisOk(o){
@@ -113,7 +114,7 @@ function permisOk(o){
   if (F.smin!=="" && !(o.surf_commerce>=+F.smin)) return false;
   if (F.smax!=="" && !(o.surf_commerce<=+F.smax)) return false;
   if (F.act || F.ptype || +F.age>0 || F.ferme || F.prio || F.proc) return false;
-  if (F.q){ const hay=[o.adresse,o.commune,o.demandeur,o.nature].join(" ").toLowerCase(); if(!hay.includes(F.q.toLowerCase())) return false; }
+  if (F.q){ const hay=[o.adresse,o.commune,o.demandeur,o.nature].join(" "); if(!norm(hay).includes(norm(F.q))) return false; }
   return true;
 }
 const vacColor = v => ({hi:"#F2C230", mid:"#1F7A8C", lo:"#8A9A95"})[prioOf(v.score)[0]];
