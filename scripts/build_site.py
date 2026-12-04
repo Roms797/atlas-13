@@ -5,6 +5,8 @@ public/d/<dép>.json   un fichier chiffré par département : vacants et permis
 Une seule dérivation de clé par passage (même sel pour tous les fichiers, vecteur d'initialisation propre à chacun).
 """
 import base64, glob, gzip, json, os, shutil, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import site_store
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -22,6 +24,10 @@ for p in sorted(glob.glob(os.path.join(DATA, "*.json.gz"))):
         with gzip.open(p, "rt", encoding="utf-8") as f: deps.append(json.load(f))
     except Exception as ex:
         print(f"Fichier illisible ignoré : {p} ({type(ex).__name__})")
+# Départements calculés lors de passages précédents : repris de la carte publiée.
+anciens = site_store.departements(pw, exclure={d["dep"] for d in deps})
+print(f"{len(deps)} départements calculés ou en cache, {len(anciens)} repris de la carte publiée")
+deps += anciens
 if not deps:
     sys.exit("Aucune donnée produite : le site précédent reste en ligne.")
 

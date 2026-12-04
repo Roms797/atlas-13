@@ -180,7 +180,8 @@ def sirene():
 
 # ---------------------------------------------------------------- 2. Locaux des personnes morales
 def owner_type(groupe, forme_abr, forme, denom):
-    g = (groupe or "")[:1]; f = (forme_abr or "").upper(); d = strip(denom)
+    groupe, forme_abr, forme, denom = sv(groupe), sv(forme_abr), sv(forme), sv(denom)
+    g = groupe[:1]; f = forme_abr.upper(); d = strip(denom)
     if g and g in "12349": return "Collectivité / bailleur public"
     if g == "5": return "Bailleur social (HLM)"
     if re.search(r"\b(SCPI|OPCI|ASSURANCE|ASSURANCES|PREDICA|AXA|ALLIANZ|GENERALI|CNP|AMUNDI|PRIMONIAL|PERIAL|CORUM|SOFIDY|UNOFI|PRAEMIA|PAREF|IMMORENTE|CAISSE DES DEPOTS|MUTUELLE|MACIF|MAIF|MAAF|GROUPAMA|AG2R|MALAKOFF|KLEPIERRE|UNIBAIL|MERCIALYS|CARMILA|ICADE|GECINA|ALTAREA|FREY|CEETRUS|NHOOD|IMMOCHAN)\b", d):
@@ -252,6 +253,7 @@ def dvf():
 # ---------------------------------------------------------------- 3 bis. Surface des locaux : DPE tertiaires (ADEME), voir scripts/dpe.py
 import sys
 import dpe as dpe_mod
+import site_store
 
 def surface_of(k1, k2, dpe):
     """Surfaces des locaux diagnostiqués à cette adresse (rapprochement exact, sinon approché)."""
@@ -412,13 +414,21 @@ def bodacc_france(sirens, years=5, budget_s=20 * 60):
     return by
 
 # ---------------------------------------------------------------- 6. Sitadel + géocodage BAN
-def geocode_ban(df, cols):
-    """Géocode un tableau via l'API adresse (envoi CSV). Renvoie latitude, longitude, score."""
-    buf = io.StringIO(); df[cols].to_csv(buf, index=False)
-    r = S.post("https://api-adresse.data.gouv.fr/search/csv/", files={"data": ("a.csv", buf.getvalue().encode("utf-8"))},
-               data=[("columns", "adresse"), ("citycode", "insee"), ("postcode", "cp")], timeout=600)
-    r.raise_for_status()
-    g = pd.read_csv(io.StringIO(r.content.decode("utf-8")), dtype=str)
+def geocode_ban(df, cols, lot=800):
+    """Géocode un tableau via l'API adresse (envoi CSV, par lots, avec nouvelles tentatives). Renvoie latitude, longitude, score."""
+    parts = []
+    for i in range(0, len(df), lot):
+        buf = io.StringIO(); df[cols].iloc[i:i + lot].to_csv(buf, index=False)
+        for essai in range(4):
+            try:
+                r = S.post("https://api-adresse.data.gouv.fr/search/csv/", files={"data": ("a.csv", buf.getvalue().encode("utf-8"))},
+                           data=[("columns", "adresse"), ("citycode", "insee"), ("postcode", "cp")], timeout=600)
+                r.raise_for_status(); break
+            except Exception:
+                if essai == 3: raise
+                time.sleep(5 + 10 * essai)
+        parts.append(pd.read_csv(io.StringIO(r.content.decode("utf-8")), dtype=str))
+    g = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     return pd.to_numeric(g.get("latitude"), errors="coerce"), pd.to_numeric(g.get("longitude"), errors="coerce"), pd.to_numeric(g.get("result_score"), errors="coerce")
 
 def prepare_sitadel():
@@ -620,9 +630,13 @@ LIGNES = []
 if __name__ == "__main__":
     etat = load_cache("etat_departements.json")   # dép -> date du dernier calcul réussi
     rang = {d: i for i, d in enumerate(PRIORITE)}
-    ordre = sorted(DEPARTEMENTS, key=lambda d: (d != "13", etat.get(d, ""), rang.get(d, 999), d))
     GERANTS_CACHE.update(load_cache("gerants.json.gz") or load_cache("gerants.json"))
-    manquants = [d for d in DEPARTEMENTS if not os.path.exists(f"{OUT_DIR}/{d}.json.gz")]
+    # Ce qui est déjà publié sur la carte compte comme calculé (le cache de GitHub peut se perdre d'un passage à l'autre).
+    publies = {d["code"]: (d.get("genere") or "")[:10] for d in (site_store.index(os.environ.get("MOT_DE_PASSE", "")).get("departements") or [])}
+    for d, g in publies.items(): etat[d] = max(etat.get(d, ""), g)
+    ordre = sorted(DEPARTEMENTS, key=lambda d: (d != "13", etat.get(d, ""), rang.get(d, 999), d))
+    manquants = [d for d in DEPARTEMENTS if not os.path.exists(f"{OUT_DIR}/{d}.json.gz") and d not in publies]
+    log(f"Carte publiée : {len(publies)} départements ; cache conservé : {sum(1 for d in DEPARTEMENTS if os.path.exists(f'{OUT_DIR}/{d}.json.gz'))}")
     BUDGET.update(REGLAGES.get("budget_api_si_incomplet" if manquants else "budget_api") or {})
     log(f"{len(manquants)} départements jamais calculés ; budget d'API du passage : gérants {BUDGET['gerants']/60:.0f} min, cadastre {BUDGET['cadastre']/60:.0f} min")
     sirens = step("sirene_france", prepare_sirene)
@@ -640,7 +654,7 @@ if __name__ == "__main__":
                 if PARCELLES is not None: save_cache("parcelles.json.gz", PARCELLES)
     save_cache("etat_departements.json", etat); save_cache("gerants.json.gz", GERANTS_CACHE)
     if PARCELLES is not None: save_cache("parcelles.json.gz", PARCELLES)
-    couverts = sorted(d for d in DEPARTEMENTS if os.path.exists(f"{OUT_DIR}/{d}.json.gz"))
+    couverts = sorted(d for d in DEPARTEMENTS if os.path.exists(f"{OUT_DIR}/{d}.json.gz") or d in publies)
     REPORT.append(f"## Ce passage : {len(faits)} départements calculés" + (f", {len(rates)} en échec ({', '.join(rates)})" if rates else "") +
                   f" ; {len(couverts)} sur {len(DEPARTEMENTS)} disponibles sur la carte")
     REPORT.append("| Dép. | Nom | Vacants | dont surface connue | dont propriétaire société | Commerces en procédure | Permis | Adresses avec DPE | Durée |\n|---|---|---|---|---|---|---|---|---|\n" + "\n".join(LIGNES))
