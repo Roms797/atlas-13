@@ -1,0 +1,6 @@
+{
+  "_note": "Budget en secondes des API lentes (gérants de SCI, cadastre) par passage. Tant que des départements n'ont jamais été calculés, on limite ces appels pour couvrir la France plus vite ; ensuite on reprend le budget normal.",
+  "budget_api_si_incomplet": {"gerants": 360, "cadastre": 240},
+  "budget_api": {"gerants": 1500, "cadastre": 1200},
+  "relance": "2026-12-04 13:40"
+}

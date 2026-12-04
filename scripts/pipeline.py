@@ -39,6 +39,11 @@ STATS = {}   # comptages du département en cours (publiés dans reports/etat.md
 # Budget du passage (le job GitHub est coupé à 100 min) : on ne commence plus de département après DEADLINE.
 DEADLINE = T0 + float(os.environ.get("ATLAS_BUDGET_MIN", "76")) * 60
 BUDGET = {"gerants": 25 * 60, "cadastre": 20 * 60}   # secondes d'appels aux API lentes, pour tout le passage
+# Réglages modifiables sans toucher au code : scripts/reglages.json (modifier ce fichier relance aussi un passage).
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "reglages.json"), encoding="utf-8") as _f: REGLAGES = json.load(_f)
+except Exception:
+    REGLAGES = {}
 
 def log(msg):
     line = f"[{time.time()-T0:6.0f}s] {msg}"; print(line, flush=True); REPORT.append("- " + str(msg))
@@ -617,6 +622,9 @@ if __name__ == "__main__":
     rang = {d: i for i, d in enumerate(PRIORITE)}
     ordre = sorted(DEPARTEMENTS, key=lambda d: (d != "13", etat.get(d, ""), rang.get(d, 999), d))
     GERANTS_CACHE.update(load_cache("gerants.json.gz") or load_cache("gerants.json"))
+    manquants = [d for d in DEPARTEMENTS if not os.path.exists(f"{OUT_DIR}/{d}.json.gz")]
+    BUDGET.update(REGLAGES.get("budget_api_si_incomplet" if manquants else "budget_api") or {})
+    log(f"{len(manquants)} départements jamais calculés ; budget d'API du passage : gérants {BUDGET['gerants']/60:.0f} min, cadastre {BUDGET['cadastre']/60:.0f} min")
     sirens = step("sirene_france", prepare_sirene)
     liq = (step("bodacc", bodacc_france, sirens) if sirens else None) or {}
     step("permis_france", prepare_sitadel)
