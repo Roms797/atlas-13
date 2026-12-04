@@ -1,18 +1,44 @@
-"""Atlas 13 – moteur de croisement des fichiers publics pour un département.
+"""Atlas – moteur de croisement des fichiers publics, France métropolitaine, département par département.
 
-Écrit dans /tmp/atlas-out : vacants.json, procedures.json, permis.json (jamais publiés en clair).
+Chaque passage traite autant de départements que le temps le permet (le 13 d'abord, puis les moins à jour)
+et garde le résultat de chacun dans cache/out/<dép>.json.gz (jamais publié en clair : build_site.py le chiffre).
 Rapport public reports/etat.md : uniquement des comptages, aucune donnée nominative.
 """
 import datetime as dt, io, json, os, re, time, traceback, unicodedata, zipfile
 import duckdb, pandas as pd, requests
 
-DEP = os.environ.get("DEPARTEMENT", "13")
-OUT = "/tmp/atlas-out"
+DEP = "13"   # département en cours (modifié par la boucle principale)
+DEPARTEMENTS = {
+    "01": "Ain", "02": "Aisne", "03": "Allier", "04": "Alpes-de-Haute-Provence", "05": "Hautes-Alpes", "06": "Alpes-Maritimes",
+    "07": "Ardèche", "08": "Ardennes", "09": "Ariège", "10": "Aube", "11": "Aude", "12": "Aveyron", "13": "Bouches-du-Rhône",
+    "14": "Calvados", "15": "Cantal", "16": "Charente", "17": "Charente-Maritime", "18": "Cher", "19": "Corrèze",
+    "2A": "Corse-du-Sud", "2B": "Haute-Corse", "21": "Côte-d'Or", "22": "Côtes-d'Armor", "23": "Creuse", "24": "Dordogne",
+    "25": "Doubs", "26": "Drôme", "27": "Eure", "28": "Eure-et-Loir", "29": "Finistère", "30": "Gard", "31": "Haute-Garonne",
+    "32": "Gers", "33": "Gironde", "34": "Hérault", "35": "Ille-et-Vilaine", "36": "Indre", "37": "Indre-et-Loire", "38": "Isère",
+    "39": "Jura", "40": "Landes", "41": "Loir-et-Cher", "42": "Loire", "43": "Haute-Loire", "44": "Loire-Atlantique",
+    "45": "Loiret", "46": "Lot", "47": "Lot-et-Garonne", "48": "Lozère", "49": "Maine-et-Loire", "50": "Manche", "51": "Marne",
+    "52": "Haute-Marne", "53": "Mayenne", "54": "Meurthe-et-Moselle", "55": "Meuse", "56": "Morbihan", "57": "Moselle",
+    "58": "Nièvre", "59": "Nord", "60": "Oise", "61": "Orne", "62": "Pas-de-Calais", "63": "Puy-de-Dôme",
+    "64": "Pyrénées-Atlantiques", "65": "Hautes-Pyrénées", "66": "Pyrénées-Orientales", "67": "Bas-Rhin", "68": "Haut-Rhin",
+    "69": "Rhône", "70": "Haute-Saône", "71": "Saône-et-Loire", "72": "Sarthe", "73": "Savoie", "74": "Haute-Savoie",
+    "75": "Paris", "76": "Seine-Maritime", "77": "Seine-et-Marne", "78": "Yvelines", "79": "Deux-Sèvres", "80": "Somme",
+    "81": "Tarn", "82": "Tarn-et-Garonne", "83": "Var", "84": "Vaucluse", "85": "Vendée", "86": "Vienne", "87": "Haute-Vienne",
+    "88": "Vosges", "89": "Yonne", "90": "Territoire de Belfort", "91": "Essonne", "92": "Hauts-de-Seine",
+    "93": "Seine-Saint-Denis", "94": "Val-de-Marne", "95": "Val-d'Oise"}
+# Ordre de première couverture : le 13 et ses voisins, puis les grandes zones commerciales, puis le reste.
+PRIORITE = ["13", "84", "83", "04", "30", "06", "34", "05", "26", "69", "75", "92", "93", "94", "91", "78", "77", "95",
+            "31", "33", "44", "59", "67", "35", "38", "74", "73", "57", "54", "76", "45", "37", "21", "63", "66", "64", "17"]
+OUT_DIR = "cache/out"
 TODAY = dt.date.today()
-S = requests.Session(); S.headers["User-Agent"] = "atlas-13/1.0"
+S = requests.Session(); S.headers["User-Agent"] = "atlas/1.0"
 CON = duckdb.connect()
-REPORT = [f"# État du moteur – département {DEP}", f"Exécuté le {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}"]
+CON.execute("SET memory_limit='10GB'"); CON.execute("SET temp_directory='/tmp/duck'"); CON.execute("SET preserve_insertion_order=false")
+REPORT = ["# État du moteur – France métropolitaine", f"Exécuté le {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}"]
 T0 = time.time()
+STATS = {}   # comptages du département en cours (publiés dans reports/etat.md)
+# Budget du passage (le job GitHub est coupé à 100 min) : on ne commence plus de département après DEADLINE.
+DEADLINE = T0 + float(os.environ.get("ATLAS_BUDGET_MIN", "76")) * 60
+BUDGET = {"gerants": 25 * 60, "cadastre": 20 * 60}   # secondes d'appels aux API lentes, pour tout le passage
 
 def log(msg):
     line = f"[{time.time()-T0:6.0f}s] {msg}"; print(line, flush=True); REPORT.append("- " + str(msg))
@@ -100,7 +126,9 @@ except Exception:
 COMMERCE = re.compile(r"^(47\.[1-7]|47\.81|56\.10|56\.30|96\.02|96\.04|95\.2|77\.2|68\.31|79\.1|66\.22|64\.19|45\.[13]2|74\.20|86\.23|75\.00|96\.09)")
 NON_OCCUPANT = re.compile(r"^(68\.20|68\.10|68\.32|64\.20|70\.10|82\.11|41\.10|94\.99|98\.)")
 
-def sirene():
+SIRENE_DIR = "/tmp/sirene"
+def prepare_sirene():
+    """Télécharge SIRENE (établissements + unités légales) et le découpe par département, en une seule passe."""
     res = dg_resources("5b7ffc618b4c4169d30727e0")
     def pick(pat):
         c = [r for r in res if re.search(pat, r["title"], re.I) and "parquet" in (r.get("format") or "").lower()]
@@ -113,22 +141,36 @@ def sirene():
             "libelleCommuneEtablissement": "commune", "codeCommuneEtablissement": "insee", "enseigne1Etablissement": "enseigne",
             "denominationUsuelleEtablissement": "denom_usuelle", "dateCreationEtablissement": "creation",
             "coordonneeLambertAbscisseEtablissement": "x", "coordonneeLambertOrdonneeEtablissement": "y"}
-    sel = ", ".join(f'CAST("{k}" AS VARCHAR) AS {v}' for k, v in want.items() if k in cols)
-    df = CON.execute(f"SELECT {sel} FROM read_parquet('/tmp/etab.parquet') WHERE CAST(codeCommuneEtablissement AS VARCHAR) LIKE '{DEP}%'").df()
-    log(f"Établissements SIRENE dans le {DEP} : {len(df):,}")
-    CON.register("e13", df[["siren"]].drop_duplicates())
-    ucols = {r[0] for r in CON.execute("DESCRIBE SELECT * FROM read_parquet('/tmp/ul.parquet')").fetchall()}
-    uwant = [c for c in ("denominationUniteLegale",) if c in ucols]
-    usel = ", ".join(f'CAST(u."{c}" AS VARCHAR) AS {c}' for c in uwant)
-    ul = CON.execute(f"SELECT CAST(u.siren AS VARCHAR) AS siren, {usel} FROM read_parquet('/tmp/ul.parquet') u JOIN e13 ON CAST(u.siren AS VARCHAR) = e13.siren").df()
-    df = df.merge(ul, on="siren", how="left")
+    sel = ", ".join(f'CAST(e."{k}" AS VARCHAR) AS {v}' for k, v in want.items() if k in cols)
+    code = 'CAST(e."codeCommuneEtablissement" AS VARCHAR)'
+    t = time.time()
+    CON.execute(f"""COPY (
+        SELECT {sel}, u.denominationUniteLegale, substr({code}, 1, 2) AS dep
+        FROM read_parquet('/tmp/etab.parquet') e
+        LEFT JOIN (SELECT CAST(siren AS VARCHAR) AS siren, CAST(denominationUniteLegale AS VARCHAR) AS denominationUniteLegale
+                   FROM read_parquet('/tmp/ul.parquet')) u ON CAST(e.siren AS VARCHAR) = u.siren
+        WHERE {code} IS NOT NULL AND {code} NOT LIKE '97%' AND {code} NOT LIKE '98%'
+    ) TO '{SIRENE_DIR}' (FORMAT parquet, PARTITION_BY (dep), OVERWRITE_OR_IGNORE)""")
+    for f in ("/tmp/etab.parquet", "/tmp/ul.parquet"):
+        try: os.remove(f)
+        except OSError: pass
+    since = (TODAY - dt.timedelta(days=365 * 4)).isoformat()
+    sirens = {r[0] for r in CON.execute(f"""SELECT DISTINCT siren FROM read_parquet('{SIRENE_DIR}/*/*.parquet', hive_partitioning=1)
+        WHERE regexp_matches(naf, '{COMMERCE.pattern}') AND (etat = 'A' OR date_debut >= '{since}')""").fetchall()}
+    log(f"SIRENE France découpé par département en {time.time()-t:.0f} s ; {len(sirens):,} entreprises avec un commerce ouvert ou fermé depuis moins de 4 ans")
+    return sirens
+
+def sirene():
+    df = CON.execute(f"SELECT * FROM read_parquet('{SIRENE_DIR}/dep={DEP}/*.parquet')").df()
+    df = df.drop(columns=[c for c in ("dep",) if c in df])
     for c in ("x", "y"):
         if c in df: df[c] = pd.to_numeric(df[c], errors="coerce")
     df["is_com"] = df["naf"].fillna("").str.match(COMMERCE)
     df["is_occ"] = (df["etat"] == "A") & ~df["naf"].fillna("").str.match(NON_OCCUPANT)
     kk = [keys(i, n, v) for i, n, v in zip(df["insee"], df["num"], df["voie"])]
     df["k1"] = [a for a, b in kk]; df["k2"] = [b for a, b in kk]
-    log(f"Établissements commerciaux (actifs + fermés) : {int(df['is_com'].sum()):,} ; actifs : {int((df['is_com'] & (df['etat']=='A')).sum()):,}")
+    STATS["etablissements"] = len(df)
+    STATS["commerces_actifs"] = int((df["is_com"] & (df["etat"] == "A")).sum())
     return df
 
 # ---------------------------------------------------------------- 2. Locaux des personnes morales
@@ -148,11 +190,12 @@ def locaux_pm():
     url = "https://data.economie.gouv.fr/api/v2/catalog/datasets/fichiers-des-locaux-et-des-parcelles-des-personnes-morales/attachments/fichiers_des_locaux_situation_2026zip"
     download(url, "/tmp/pm.zip")
     z = zipfile.ZipFile("/tmp/pm.zip")
-    name = [n for n in z.namelist() if re.search(rf"_{DEP}0\.csv$", n)][0]
-    with z.open(name) as f:
+    names = [n for n in z.namelist() if re.search(rf"_{DEP}0\.csv$", n, re.I)] or [n for n in z.namelist() if re.search(rf"_{DEP}\w?\.csv$", n, re.I)]
+    if not names: raise RuntimeError(f"fichier des locaux introuvable pour le {DEP}")
+    with z.open(names[0]) as f:
         pm = pd.read_csv(f, sep=";", dtype=str, encoding="utf-8", on_bad_lines="skip")
     pm.columns = [strip(c).replace(" ", "_") for c in pm.columns]
-    log(f"Locaux des personnes morales : {len(pm):,} lots")
+    STATS["lots_personnes_morales"] = len(pm)
     pm["insee"] = DEP + pm["CODE_COMMUNE"].str.zfill(3)
     kk = [keys(i, n, v) for i, n, v in zip(pm["insee"], pm["N_VOIRIE"], pm["NOM_VOIE"])]
     pm["k1"] = [a for a, b in kk]; pm["k2"] = [b for a, b in kk]
@@ -176,11 +219,17 @@ def owners_by_key(pm, key):
 def dvf():
     frames = []
     for y in range(TODAY.year - 5, TODAY.year + 1):
+        path = f"/tmp/dvf-{DEP}-{y}.csv.gz"
         try:
-            download(f"https://files.data.gouv.fr/geo-dvf/latest/csv/{y}/departements/{DEP}.csv.gz", f"/tmp/dvf{y}.csv.gz")
-            frames.append(pd.read_csv(f"/tmp/dvf{y}.csv.gz", dtype=str, low_memory=False))
+            download(f"https://files.data.gouv.fr/geo-dvf/latest/csv/{y}/departements/{DEP}.csv.gz", path)
+            f = pd.read_csv(path, dtype=str, low_memory=False)
+            frames.append(f[f["type_local"].fillna("").str.startswith("Local")])
         except Exception:
             pass
+        finally:
+            try: os.remove(path)
+            except OSError: pass
+    if not frames: return {}, {}   # Alsace-Moselle : pas de DVF
     d = pd.concat(frames)
     d = d[d["type_local"].fillna("").str.startswith("Local")]
     d["surface"] = pd.to_numeric(d["surface_reelle_bati"], errors="coerce")
@@ -188,7 +237,7 @@ def dvf():
     kk = [keys(i, n, v) for i, n, v in zip(d["code_commune"], d["adresse_numero"], d["adresse_nom_voie"])]
     d["k1"] = [a for a, b in kk]; d["k2"] = [b for a, b in kk]
     d = d.sort_values("date_mutation")
-    log(f"Ventes de locaux commerciaux (DVF, {len(frames)} ans) : {len(d):,}")
+    STATS["ventes_locaux"] = len(d)
     rec = lambda r: {"date": r["date_mutation"], "prix": None if pd.isna(r["prix"]) else float(r["prix"]),
                      "surface": None if pd.isna(r["surface"]) else float(r["surface"]), "parcelle": sv(r["id_parcelle"])}
     by1 = {k: rec(r) for k, r in d.dropna(subset=["k1"]).groupby("k1").tail(1).set_index("k1").iterrows()}
@@ -213,12 +262,18 @@ def surface_of(k1, k2, dpe):
 
 # ---------------------------------------------------------------- 4. Dirigeants des SCI
 CACHE_DIR = "cache"
+def _open(path, mode, gz):
+    import gzip
+    return gzip.open(path, mode + "t", encoding="utf-8") if gz else open(path, mode, encoding="utf-8")
 def load_cache(name):
     p = os.path.join(CACHE_DIR, name)
-    try: return json.load(open(p))
+    try:
+        with _open(p, "r", p.endswith(".gz")) as f: return json.load(f)
     except Exception: return {}
 def save_cache(name, data):
-    os.makedirs(CACHE_DIR, exist_ok=True); json.dump(data, open(os.path.join(CACHE_DIR, name), "w"), separators=(",", ":"))
+    p = os.path.join(CACHE_DIR, name); os.makedirs(os.path.dirname(p), exist_ok=True)
+    with _open(p + ".part", "w", p.endswith(".gz")) as f: json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(p + ".part", p)
 
 GERANTS = {}
 GERANTS_CACHE = {}   # siren -> {"d": date de consultation, "v": résultat}, conservé d'un passage à l'autre
@@ -290,41 +345,66 @@ def aggregate_annonces(rows, by=None):
         cur = by.setdefault(a["siren"], {"liquidation": False, "derniere": None, "mandataire": "", "annonce_mandataire": None})
         if re.search(r"liquidation", f"{a['nature'] or ''} {a['famille'] or ''}", re.I): cur["liquidation"] = True
         if cur["derniere"] is None or (a["date"] or "") >= (cur["derniere"]["date"] or ""): cur["derniere"] = a
-        m = extract_mandataire(a["complement"])
-        if m: cur["mandataire"] = m; cur["annonce_mandataire"] = a["url"]
+        m = extract_mandataire(a.get("complement"))
+        if m and (a["date"] or "") >= cur.get("date_mandataire", ""):
+            cur["mandataire"] = m; cur["annonce_mandataire"] = a["url"]; cur["date_mandataire"] = a["date"] or ""
     return by
 
-def bodacc_all(years=5):
-    since = (TODAY - dt.timedelta(days=365 * years)).isoformat()
-    r = S.get(BODACC + "/exports/json", params={
-        "where": f'numerodepartement="{DEP}" and familleavis="collective" and dateparution >= date\'{since}\'',
-        "select": "registre,dateparution,jugement,url_complete,tribunal,commercant"}, timeout=600)
-    r.raise_for_status()
-    rows = [parse_annonce(a) for a in r.json()]
-    by = aggregate_annonces(rows)
-    log(f"BODACC sur {years} ans : {len(rows):,} annonces, {len(by):,} entreprises, mandataire trouvé pour {sum(1 for v in by.values() if v['mandataire']):,}")
-    return by
-
-def bodacc_national(sirens, months=18):
-    """Procédures publiées hors du département (siège ailleurs : chaînes, enseignes nationales),
-    gardées seulement pour les entreprises qui ont un commerce ouvert dans le département."""
+def _bodacc_chunk(a, b, sirens):
+    """Annonces de procédures collectives publiées entre a (inclus) et b (exclu), toute la France, pour les SIREN voulus."""
     import csv
     csv.field_size_limit(10_000_000)
-    since = (TODAY - dt.timedelta(days=30 * months)).isoformat()
-    t, lus, rows = time.time(), 0, []
-    with S.get(BODACC + "/exports/csv", stream=True, timeout=1200, params={
-            "where": f'familleavis="collective" and numerodepartement!="{DEP}" and dateparution >= date\'{since}\'',
+    rows, lus = [], 0
+    with S.get(BODACC + "/exports/csv", stream=True, timeout=1800, params={
+            "where": f"familleavis=\"collective\" and dateparution >= date'{a}' and dateparution < date'{b}'",
             "select": "registre,dateparution,jugement,url_complete,tribunal,commercant,numerodepartement", "delimiter": ";"}) as r:
         r.raise_for_status(); r.raw.decode_content = True
-        for a in csv.DictReader(io.TextIOWrapper(r.raw, encoding="utf-8-sig", newline=""), delimiter=";"):
+        for x in csv.DictReader(io.TextIOWrapper(r.raw, encoding="utf-8-sig", newline=""), delimiter=";"):
             lus += 1
-            sir = re.sub(r"\D", "", a.get("registre") or "")[:9]
-            if sir in sirens:
-                p = parse_annonce(a); p["dep_annonce"] = a.get("numerodepartement") or ""; rows.append(p)
-    log(f"BODACC national ({months} mois, hors {DEP}) : {lus:,} annonces lues en {time.time()-t:.0f} s ; "
-        f"{len(rows):,} concernent {len({a['siren'] for a in rows}):,} entreprises ayant un commerce ouvert dans le {DEP} "
-        f"(exemples : {', '.join(sorted({a['nom'] or '' for a in rows})[:12])})")
-    return rows
+            if re.sub(r"\D", "", x.get("registre") or "")[:9] in sirens: rows.append(parse_annonce(x))
+    return rows, lus
+
+def bodacc_france(sirens, years=5, budget_s=20 * 60):
+    """Procédures collectives de toute la France sur 5 ans, gardées pour les entreprises qui ont des commerces.
+    En cache : chaque passage lit d'abord les annonces parues depuis le précédent, puis remonte dans le passé
+    (par trimestre, du plus récent au plus ancien) jusqu'à couvrir 5 ans, dans la limite de budget_s."""
+    c = load_cache("bodacc.json.gz") or {}
+    by = c.get("by") or {}
+    debut = (TODAY - dt.timedelta(days=365 * years)).isoformat()
+    fin = (TODAY + dt.timedelta(days=1)).isoformat()
+    de, a_ = c.get("de"), c.get("a")
+    if not (de and a_): de = a_ = fin
+    t, lus_total, nouvelles = time.time(), 0, 0
+    def lire(a, b):
+        nonlocal lus_total, nouvelles
+        for essai in range(3):
+            try:
+                rows, lus = _bodacc_chunk(a, b, sirens); break
+            except Exception as ex:
+                if essai == 2:
+                    log(f"BODACC : échec sur la période {a} – {b} ({type(ex).__name__}), reprise au prochain passage"); return False
+                time.sleep(10)
+        aggregate_annonces(rows, by)
+        for v in by.values():
+            if v.get("derniere"): v["derniere"].pop("complement", None)
+        lus_total += lus; nouvelles += len(rows); return True
+    # 1. les nouveautés, depuis le dernier passage
+    a = (dt.date.fromisoformat(a_) - dt.timedelta(days=10)).isoformat() if a_ < fin else fin
+    while a < fin:
+        b = min((dt.date.fromisoformat(a) + dt.timedelta(days=92)).isoformat(), fin)
+        if not lire(a, b): break
+        a_ = a = b
+    # 2. le passé, trimestre par trimestre, tant que le budget le permet
+    while de > debut and time.time() - t < budget_s:
+        a = max((dt.date.fromisoformat(de) - dt.timedelta(days=92)).isoformat(), debut)
+        if not lire(a, de): break
+        de = a
+    by = {k: v for k, v in by.items() if v.get("derniere") and (v["derniere"].get("date") or "") >= debut}
+    save_cache("bodacc.json.gz", {"de": de, "a": a_, "by": by})
+    log(f"BODACC France : {lus_total:,} annonces lues en {time.time()-t:.0f} s, {nouvelles:,} retenues ; "
+        f"{len(by):,} entreprises à commerces avec une procédure ; période couverte : {de} – {a_}"
+        + ("" if de <= debut else " (le reste sera lu aux prochains passages)"))
+    return by
 
 # ---------------------------------------------------------------- 6. Sitadel + géocodage BAN
 def geocode_ban(df, cols):
@@ -336,11 +416,17 @@ def geocode_ban(df, cols):
     g = pd.read_csv(io.StringIO(r.content.decode("utf-8")), dtype=str)
     return pd.to_numeric(g.get("latitude"), errors="coerce"), pd.to_numeric(g.get("longitude"), errors="coerce"), pd.to_numeric(g.get("result_score"), errors="coerce")
 
-def sitadel():
+def prepare_sitadel():
+    """Charge une fois les permis créant du commerce depuis 2019, toute la France."""
     url = "https://data.statistiques.developpement-durable.gouv.fr/dido/api/v1/datafiles/f8f0700f-806c-40a7-83b1-f21cf507e7c4/csv"
     download(url, "/tmp/sitadel.csv")
-    s = CON.execute(f"""SELECT * FROM read_csv('/tmp/sitadel.csv', delim=';', header=true, all_varchar=true, quote='"', ignore_errors=true)
-                        WHERE DEP_CODE = '{DEP}'""").df()
+    n = lambda c: f"coalesce(try_cast(replace({c}, ',', '.') AS DOUBLE), 0)"
+    CON.execute(f"""CREATE OR REPLACE TABLE sitadel AS SELECT * FROM read_csv('/tmp/sitadel.csv', delim=';', header=true, all_varchar=true, quote='"', ignore_errors=true)
+                    WHERE {n('SURF_COM_CREEE')} + {n('SURF_COM_ISSUE_TRANSFO')} > 0 AND coalesce(DATE_REELLE_AUTORISATION, '') >= '2019-01-01'""")
+    log(f"Permis créant du commerce depuis 2019, France : {CON.execute('SELECT count(*) FROM sitadel').fetchone()[0]:,}")
+
+def sitadel():
+    s = CON.execute(f"SELECT * FROM sitadel WHERE DEP_CODE = '{DEP}'").df()
     num = lambda c: pd.to_numeric(s.get(c), errors="coerce").fillna(0)
     s["surf_com"] = num("SURF_COM_CREEE") + num("SURF_COM_ISSUE_TRANSFO")
     s["surf_com_demolie"] = num("SURF_COM_DEMOLIE")
@@ -351,7 +437,7 @@ def sitadel():
         lat, lon, score = geocode_ban(s, ["adresse", "insee", "cp"])
         s["lat"], s["lon"], s["gscore"] = lat.values, lon.values, score.values
     except Exception as e:
-        log(f"Géocodage des permis impossible ({type(e).__name__})"); s["lat"] = s["lon"] = s["gscore"] = None
+        log(f"{DEP} : géocodage des permis impossible ({type(e).__name__})"); s["lat"] = s["lon"] = s["gscore"] = None
     etat = {"2": "Autorisé, non commencé", "4": "Annulé", "5": "Commencé", "6": "Achevé"}
     out = []
     for r in s.itertuples():
@@ -365,7 +451,7 @@ def sitadel():
                     "surf_commerce_demolie": int(r.surf_com_demolie), "parcelle": f"{sv(r.SEC_CADASTRE1)} {sv(r.NUM_CADASTRE1)}".strip(),
                     "non_sorti": e == "2" and age_m is not None and age_m >= 24,
                     "lat": round(float(r.lat), 6) if ok else None, "lon": round(float(r.lon), 6) if ok else None})
-    log(f"Permis de commerce depuis 2019 : {len(out):,} ; non sortis : {sum(o['non_sorti'] for o in out):,} ; placés sur la carte : {sum(1 for o in out if o['lat']):,}")
+    STATS.update(permis=len(out), permis_non_sortis=sum(o["non_sorti"] for o in out), permis_sur_carte=sum(1 for o in out if o["lat"]))
     return out
 
 # ---------------------------------------------------------------- 7. Parcelles (API cadastre IGN)
@@ -387,9 +473,11 @@ def cadastre_point(lat, lon):
             time.sleep(2)
     return None
 
-def add_parcelles(vac, budget_s=20 * 60):
-    cache = load_cache("parcelles.json")
-    t, calls, src = time.time(), 0, {"proprietaire": 0, "dvf": 0, "cadastre": 0, "aucune": 0}
+PARCELLES = None
+def add_parcelles(vac):
+    global PARCELLES
+    if PARCELLES is None: PARCELLES = load_cache("parcelles.json.gz") or load_cache("parcelles.json")
+    cache, calls, src = PARCELLES, 0, {"proprietaire": 0, "dvf": 0, "cadastre": 0, "aucune": 0}
     for v in vac:
         pc = None
         for o in v["proprietaires"]:
@@ -400,15 +488,15 @@ def add_parcelles(vac, budget_s=20 * 60):
         if not pc and v.get("lat") and v.get("lon"):
             ck = f"{v['lat']:.6f},{v['lon']:.6f}"
             if ck in cache: pc = cache[ck] or None
-            elif time.time() - t < budget_s:
-                res = cadastre_point(v["lat"], v["lon"]); calls += 1; time.sleep(0.12)
+            elif BUDGET["cadastre"] > 0 and time.time() < DEADLINE:
+                t1 = time.time(); res = cadastre_point(v["lat"], v["lon"]); calls += 1; time.sleep(0.12)
+                BUDGET["cadastre"] -= time.time() - t1
                 if res is not None: cache[ck] = res
                 pc = res or None
         v["parcelle"] = pc
         src[pc["source"] if pc else "aucune"] += 1
         for o in v["proprietaires"]: o.pop("parcelle", None)
-    save_cache("parcelles.json", cache)
-    log(f"Parcelles des vacants : {json.dumps(src)} ; {calls:,} appels à l'API cadastre")
+    STATS.update(parcelles=src, appels_cadastre=calls)
     return vac
 
 # ---------------------------------------------------------------- Croisement
@@ -439,18 +527,21 @@ def build_vacants(e, pm, dvf1, dvf2, liq, dpe):
             "nb_fermetures": int(len(sub)), "proprietaires": own1.get(k) or own2.get(k2) or [],
             "dvf": dvf1.get(k) or ({**dvf2[k2], "approx": True} if k2 in dvf2 else None),
             "surface_local": surface_of(k, k2, dpe)})
-    log(f"Vacants avec la surface du local (DPE) : {sum(1 for v in out if v['surface_local'] and not v['surface_local']['approx']):,} à l'adresse exacte, "
-        f"{sum(1 for v in out if v['surface_local'] and v['surface_local']['approx']):,} par rapprochement approché ; "
-        f"avec la surface d'une vente à la même adresse : {sum(1 for v in out if v['dvf'] and v['dvf'].get('surface') and not v['dvf'].get('approx')):,}")
+    STATS.update(vacants_surface_dpe=sum(1 for v in out if v["surface_local"]),
+                 vacants_surface_vente=sum(1 for v in out if not v["surface_local"] and v["dvf"] and v["dvf"].get("surface") and not v["dvf"].get("approx")))
     sci = sorted({o["siren"] for v in out for o in v["proprietaires"][:2] if o["type"] == "SCI" and o.get("siren")})
-    log(f"Vacants probables : {len(out):,} ; propriétaire société identifié : {sum(1 for v in out if v['proprietaires']):,} ; SCI : {len(sci):,} ; ancien occupant en procédure : {sum(1 for v in out if v['procedure']):,}")
-    GERANTS_CACHE.update(load_cache("gerants.json"))
-    t, done = time.time(), 0
-    for s in sci[:4000]:
-        gerant(s); done += 1
-        if time.time() - t > 15 * 60: break
-    save_cache("gerants.json", GERANTS_CACHE)
-    log(f"Gérants de SCI : {done:,} sur {len(sci):,} traités ({getattr(gerant, 'api_calls', 0):,} interrogés cette fois-ci, les autres déjà connus)")
+    STATS.update(vacants=len(out), vacants_proprietaire=sum(1 for v in out if v["proprietaires"]), sci=len(sci),
+                 vacants_ancien_occupant_en_procedure=sum(1 for v in out if v["procedure"]))
+    done = 0
+    for s in sci:
+        c = GERANTS_CACHE.get(s)
+        if not (c and c.get("d", "") >= (TODAY - dt.timedelta(days=90)).isoformat()):
+            if BUDGET["gerants"] <= 0 or time.time() > DEADLINE: continue
+            t1 = time.time(); gerant(s); BUDGET["gerants"] -= time.time() - t1
+        else:
+            gerant(s)
+        done += 1
+    STATS.update(gerants_connus=done)
     for v in out:
         for o in v["proprietaires"]:
             if o["type"] == "SCI" and GERANTS.get(o["siren"]):
@@ -485,40 +576,66 @@ def build_procedures(e, liq, dpe, days=180):
                     "procedure": sv(a["nature"]) or sv(a["famille"]), "famille": sv(a["famille"]), "date_jugement": sv(a["date_jugement"]),
                     "tribunal": sv(a["tribunal"]), "url": sv(a["url"]), "mandataire": recent[r.siren]["mandataire"], "lat": lat, "lon": lon,
                     "surface_local": surface_of(r.k1, r.k2, dpe)})
-    log(f"Commerces en procédure avec la surface du local (DPE) : {sum(1 for o in out if o['surface_local']):,}")
     out.sort(key=lambda o: o["date_jugement"] or "", reverse=True)
-    log(f"Commerces encore ouverts dont l'exploitant est en procédure (6 mois) : {len(out):,}")
+    STATS.update(procedures=len(out), procedures_surface=sum(1 for o in out if o["surface_local"]))
     return out
-
-def write(name, data):
-    os.makedirs(OUT, exist_ok=True)
-    with open(f"{OUT}/{name}", "w") as f: json.dump(data, f, ensure_ascii=False, separators=(",", ":"), default=str)
 
 def step(name, fn, *a):
     try:
         r = fn(*a); save_report(); return r
     except Exception:
-        REPORT.append(f"\n**Erreur dans l'étape {name}**\n```\n{traceback.format_exc()[-2500:]}\n```"); save_report(); return None
+        REPORT.append(f"\n**Erreur dans l'étape {name} ({DEP})**\n```\n{traceback.format_exc()[-2500:]}\n```"); save_report(); return None
 
-if __name__ == "__main__":
-    permis = step("permis", sitadel)
-    if permis is not None: write("permis.json", permis)
-    liq = step("bodacc", bodacc_all) or {}
+def write_dep(data):
+    import gzip
+    os.makedirs(OUT_DIR, exist_ok=True); p = f"{OUT_DIR}/{DEP}.json.gz"
+    with gzip.open(p + ".part", "wt", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, separators=(",", ":"), default=str)
+    os.replace(p + ".part", p)
+
+def process_dep(liq):
+    """Calcule un département et range son résultat dans cache/out. Renvoie False si une étape essentielle a échoué."""
+    STATS.clear(); t = time.time()
     e = step("sirene", sirene)
-    if e is not None:
-        ouverts = set(e.loc[(e["etat"] == "A") & e["is_com"], "siren"].dropna())
-        nat = step("bodacc_national", bodacc_national, ouverts)
-        if nat: aggregate_annonces(nat, liq)
     pm = step("locaux", locaux_pm)
+    if e is None or pm is None: return False
     d = step("dvf", dvf) or ({}, {})
-    dpe = (step("dpe", dpe_mod.dpe_tertiaire, e, sys.modules[__name__]) if e is not None else None) or ({}, {})
-    if e is not None:
-        procs = step("procedures", build_procedures, e, liq, dpe)
-        if procs is not None: write("procedures.json", procs)
-    if e is not None and pm is not None:
-        vac = step("vacants", build_vacants, e, pm, d[0], d[1], liq, dpe)
-        if vac is not None:
-            vac = step("parcelles", add_parcelles, vac) or vac
-            write("vacants.json", vac)
-    log(f"Terminé en {time.time()-T0:.0f} s")
+    dpe = step("dpe", dpe_mod.dpe_tertiaire, e, sys.modules[__name__]) or ({}, {})
+    permis = step("permis", sitadel)
+    procs = step("procedures", build_procedures, e, liq, dpe)
+    vac = step("vacants", build_vacants, e, pm, d[0], d[1], liq, dpe)
+    if vac is None or procs is None: return False
+    vac = step("parcelles", add_parcelles, vac) or vac
+    write_dep({"dep": DEP, "nom": DEPARTEMENTS[DEP], "genere": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()),
+               "vacants": vac, "procedures": procs, "permis": permis or [], "stats": dict(STATS)})
+    LIGNES.append(f"| {DEP} | {DEPARTEMENTS[DEP]} | {STATS.get('vacants', 0):,} | {STATS.get('vacants_surface_dpe', 0) + STATS.get('vacants_surface_vente', 0):,} "
+                  f"| {STATS.get('vacants_proprietaire', 0):,} | {STATS.get('procedures', 0):,} | {STATS.get('permis', 0):,} | {STATS.get('dpe_adresses', 0):,} | {time.time()-t:.0f} s |")
+    return True
+
+LIGNES = []
+if __name__ == "__main__":
+    etat = load_cache("etat_departements.json")   # dép -> date du dernier calcul réussi
+    rang = {d: i for i, d in enumerate(PRIORITE)}
+    ordre = sorted(DEPARTEMENTS, key=lambda d: (d != "13", etat.get(d, ""), rang.get(d, 999), d))
+    GERANTS_CACHE.update(load_cache("gerants.json.gz") or load_cache("gerants.json"))
+    sirens = step("sirene_france", prepare_sirene)
+    liq = (step("bodacc", bodacc_france, sirens) if sirens else None) or {}
+    step("permis_france", prepare_sitadel)
+    faits, rates = [], []
+    if sirens:
+        for d in ordre:
+            if time.time() > DEADLINE: break
+            DEP = d
+            (faits if process_dep(liq) else rates).append(d)
+            if faits and faits[-1] == d: etat[d] = TODAY.isoformat()
+            if len(faits) % 5 == 0:
+                save_cache("etat_departements.json", etat); save_cache("gerants.json.gz", GERANTS_CACHE)
+                if PARCELLES is not None: save_cache("parcelles.json.gz", PARCELLES)
+    save_cache("etat_departements.json", etat); save_cache("gerants.json.gz", GERANTS_CACHE)
+    if PARCELLES is not None: save_cache("parcelles.json.gz", PARCELLES)
+    couverts = sorted(d for d in DEPARTEMENTS if os.path.exists(f"{OUT_DIR}/{d}.json.gz"))
+    REPORT.append(f"## Ce passage : {len(faits)} départements calculés" + (f", {len(rates)} en échec ({', '.join(rates)})" if rates else "") +
+                  f" ; {len(couverts)} sur {len(DEPARTEMENTS)} disponibles sur la carte")
+    REPORT.append("| Dép. | Nom | Vacants | dont surface connue | dont propriétaire société | Commerces en procédure | Permis | Adresses avec DPE | Durée |\n|---|---|---|---|---|---|---|---|---|\n" + "\n".join(LIGNES))
+    REPORT.append("Pas encore calculés : " + (", ".join(d for d in DEPARTEMENTS if d not in couverts) or "aucun"))
+    log(f"Terminé en {time.time()-T0:.0f} s ; reste du budget d'API : gérants {BUDGET['gerants']/60:.0f} min, cadastre {BUDGET['cadastre']/60:.0f} min")
     save_report()

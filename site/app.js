@@ -56,11 +56,11 @@ map.on("overlayadd", e=>{ if(e.layer===cadastre){ store.set("atlas-cadastre","1"
 map.on("overlayremove", e=>{ if(e.layer===cadastre) store.set("atlas-cadastre","0"); });
 
 const clusterOpts = {chunkedLoading:true, maxClusterRadius:45, disableClusteringAtZoom:17, showCoverageOnHover:false, spiderfyOnMaxZoom:true};
-const G = { vac: L.markerClusterGroup(clusterOpts), proc: L.layerGroup(), permis: L.layerGroup() };
+const G = { vac: L.markerClusterGroup(clusterOpts), proc: L.markerClusterGroup(Object.assign({}, clusterOpts, {maxClusterRadius:35})), permis: L.layerGroup() };
 let parcelLayer = null;
 
 /* ---------- Données ---------- */
-const D = { vac:[], proc:[], permis:[], genere:"" };
+const D = { vac:[], proc:[], permis:[], genere:"", dep:"", deps:[] };
 const norm = t => String(t||"").normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/\s+/g," ").trim().toLowerCase();
 const F = { q:"", commune:"", ptype:"", age:"0", smin:"", smax:"", ferme:"", prio:"", act:"", proc:"", permis:"" };
 try { Object.assign(F, JSON.parse(store.get("atlas-filtres")||"{}")); } catch(e){}
@@ -129,7 +129,7 @@ function rebuild(){
   G.vac.clearLayers(); G.proc.clearLayers(); G.permis.clearLayers();
   const vac=D.vac.filter(v=>v.lat&&v.lon&&vacOk(v));
   G.vac.addLayers(vac.map(v=>mk([v.lat,v.lon], vacColor(v), v.score>=8?8:6, "vac", v)));
-  D.proc.filter(o=>o.lat&&o.lon&&procOk(o)).forEach(o=>mk([o.lat,o.lon], "#C0392B", 6, "proc", o).addTo(G.proc));
+  G.proc.addLayers(D.proc.filter(o=>o.lat&&o.lon&&procOk(o)).map(o=>mk([o.lat,o.lon], "#C0392B", 6, "proc", o)));
   D.permis.filter(o=>o.lat&&o.lon&&permisOk(o)).forEach(o=>mk([o.lat,o.lon], o.non_sorti?"#E07B00":"#6D4AA3", 6, "permis", o).addTo(G.permis));
   $("#n-vac").textContent = fmtNum(vac.length);
   $("#n-proc").textContent = fmtNum(G.proc.getLayers().length);
@@ -147,15 +147,30 @@ function visibleItems(){
 function renderList(){
   const items=visibleItems(); const shown=items.slice(0,120);
   $("#count").textContent = `${fmtNum(items.length)} résultat${items.length>1?"s":""}`;
+  let ailleurs = 0;
+  if (F.q){
+    if (map.hasLayer(G.vac)) ailleurs += D.vac.filter(v=>v.lat&&v.lon&&vacOk(v)).length;
+    if (map.hasLayer(G.proc)) ailleurs += D.proc.filter(o=>o.lat&&o.lon&&procOk(o)).length;
+    if (map.hasLayer(G.permis)) ailleurs += D.permis.filter(o=>o.lat&&o.lon&&permisOk(o)).length;
+    ailleurs -= items.length;
+  }
   $("#list").innerHTML = shown.map(([k,o],i)=>{
     if (k==="vac"){ const p=o.proprietaires&&o.proprietaires[0];
       return `<button class="item" type="button" data-i="${i}"><span class="dot" style="background:${vacColor(o)}"></span><b>${esc(titleCase(o.adresse))}</b>${o.age_gerant>=60?`<span class="age">${o.age_gerant} ans</span>`:"<span></span>"}<span class="s">${esc(titleCase(o.commune))} · ${esc(o.dernier.nom||nafLabel(o.dernier.naf))} · fermé ${fmtDate(o.dernier.fermeture)}${surfaces(o).length?` · ${surfaces(o).map(fmtNum).join(" / ")} m²`:""}${p?` · ${esc(p.nom)}`:""}</span></button>`; }
     if (k==="proc") return `<button class="item" type="button" data-i="${i}"><span class="dot" style="background:#C0392B"></span><b>${esc(o.nom||o.exploitant)}</b><span></span><span class="s">${esc(titleCase(o.commune))} · ${esc(o.famille||"Procédure")} · ${fmtDate(o.date_jugement)}</span></button>`;
     return `<button class="item" type="button" data-i="${i}"><span class="dot" style="background:${o.non_sorti?"#E07B00":"#6D4AA3"}"></span><b>${esc(titleCase(o.adresse)||"Permis "+o.numero)}</b><span></span><span class="s">${esc(titleCase(o.commune))} · ${fmtNum(o.surf_commerce)} m² · ${o.non_sorti?"non sorti":esc(o.etat)}</span></button>`;
-  }).join("") + (items.length>shown.length?`<div class="more">${fmtNum(items.length-shown.length)} autres : zoomez ou affinez les filtres.</div>`:"") + (!items.length?`<div class="more">Aucun résultat dans cette zone. Dézoomez ou élargissez les filtres.</div>`:"");
+  }).join("") + (items.length>shown.length?`<div class="more">${fmtNum(items.length-shown.length)} autres : zoomez ou affinez les filtres.</div>`:"") + (ailleurs>0?`<div class="more">${fmtNum(ailleurs)} autre${ailleurs>1?"s":""} hors de la zone affichée : <button class="btn sm" type="button" data-voir-tout>Tout afficher</button></div>`:"") + (!items.length&&!ailleurs?`<div class="more">Aucun résultat dans cette zone. Dézoomez ou élargissez les filtres.</div>`:"");
   $("#list")._items = shown;
 }
 $("#list").addEventListener("click", e=>{
+  if (e.target.closest("[data-voir-tout]")){
+    const pts=[];
+    if (map.hasLayer(G.vac)) D.vac.forEach(v=>{ if(v.lat&&v.lon&&vacOk(v)) pts.push([v.lat,v.lon]); });
+    if (map.hasLayer(G.proc)) D.proc.forEach(o=>{ if(o.lat&&o.lon&&procOk(o)) pts.push([o.lat,o.lon]); });
+    if (map.hasLayer(G.permis)) D.permis.forEach(o=>{ if(o.lat&&o.lon&&permisOk(o)) pts.push([o.lat,o.lon]); });
+    if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.05), {maxZoom:16});
+    return;
+  }
   const b=e.target.closest(".item"); if(!b) return; const [k,o]=$("#list")._items[+b.dataset.i];
   map.setView([o.lat,o.lon], Math.max(map.getZoom(),18)); openDetail(k,o);
 });
@@ -240,8 +255,9 @@ Object.entries(FIELDS).forEach(([k,s])=>$(s).addEventListener("input", e=>{
   clearTimeout(fT); fT=setTimeout(()=>{ rebuild(); if(k==="commune" && F.commune) fitCommune(); }, e.target.type==="search"||e.target.type==="number"?250:0);
 }));
 $("#f-reset").addEventListener("click", ()=>{ Object.keys(F).forEach(k=>F[k]= k==="age"?"0":""); syncInputs(); store.set("atlas-filtres", JSON.stringify(F)); rebuild(); });
+const depProcs = () => D.proc.filter(o=>!o.dep || o.dep===D.dep);
 function fitCommune(){
-  const pts=[...D.vac,...D.proc,...D.permis].filter(o=>o.lat&&o.lon&&titleCase(o.commune)===F.commune).map(o=>[o.lat,o.lon]);
+  const pts=[...D.vac,...depProcs(),...D.permis].filter(o=>o.lat&&o.lon&&titleCase(o.commune)===F.commune).map(o=>[o.lat,o.lon]);
   if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.1), {maxZoom:16});
 }
 [["#L-vac","vac"],["#L-proc","proc"],["#L-permis","permis"]].forEach(([s,k])=>{
@@ -252,38 +268,86 @@ $("#sheetToggle").addEventListener("click", ()=>{ const p=$("#panel"); const c=p
 
 /* ---------- Déchiffrement ---------- */
 const b64 = s => Uint8Array.from(atob(s), c=>c.charCodeAt(0));
-async function decrypt(pw){
-  const r = await fetch("donnees.json", {cache:"no-store"});
+let PW = "", KEY = null, KEY_SALT = "";
+async function openFile(url, pw){
+  const r = await fetch(url, {cache:"no-store"});
   if (!r.ok) throw new Error("fichier");
   const e = await r.json();
-  const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
-  const key = await crypto.subtle.deriveKey({name:"PBKDF2", salt:b64(e.salt), iterations:e.iter, hash:"SHA-256"}, km, {name:"AES-GCM", length:256}, false, ["decrypt"]);
+  if (!KEY || KEY_SALT !== e.salt || PW !== pw){
+    const km = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
+    KEY = await crypto.subtle.deriveKey({name:"PBKDF2", salt:b64(e.salt), iterations:e.iter, hash:"SHA-256"}, km, {name:"AES-GCM", length:256}, false, ["decrypt"]);
+    KEY_SALT = e.salt; PW = pw;
+  }
   let plain;
-  try { plain = await crypto.subtle.decrypt({name:"AES-GCM", iv:b64(e.iv)}, key, b64(e.ct)); }
-  catch(_) { throw new Error("mdp"); }
+  try { plain = await crypto.subtle.decrypt({name:"AES-GCM", iv:b64(e.iv)}, KEY, b64(e.ct)); }
+  catch(_) { KEY = null; throw new Error("mdp"); }
   const txt = await new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
   return JSON.parse(txt);
 }
-function start(data){
-  D.vac=data.vacants||[]; D.proc=data.procedures||[]; D.permis=data.permis||[]; D.genere=data.genere||"";
-  const communes=[...new Set([...D.vac,...D.proc,...D.permis].map(o=>titleCase(o.commune)).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"fr"));
-  $("#f-commune").insertAdjacentHTML("beforeend", communes.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join(""));
+const decrypt = pw => openFile("donnees.json", pw);
+
+function fillCommunes(){
+  const sel=$("#f-commune"); sel.querySelectorAll("option:not(:first-child)").forEach(o=>o.remove());
+  const communes=[...new Set([...D.vac,...depProcs(),...D.permis].map(o=>titleCase(o.commune)).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"fr"));
+  sel.insertAdjacentHTML("beforeend", communes.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join(""));
+  if (F.commune && !communes.includes(F.commune)){ F.commune=""; store.set("atlas-filtres", JSON.stringify(F)); }
+  sel.value = F.commune;
+}
+function fitDep(){
+  const pts=[...D.vac,...D.permis,...depProcs()].filter(o=>o.lat&&o.lon).map(o=>[o.lat,o.lon]);
+  if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.02), {maxZoom:13});
+}
+let depSeq = 0;
+async function loadDep(code, fit){
+  const seq = ++depSeq; const info = D.deps.find(x=>x.code===code);
+  $("#dep-info").textContent = "Chargement…";
+  try{
+    const data = await openFile(`d/${enc(code)}.json`, PW);
+    if (seq !== depSeq) return;
+    D.dep = code; D.vac = data.vacants||[]; D.permis = data.permis||[];
+    store.set("atlas-dep", code);
+    $("#dep-info").textContent = info ? `${fmtNum(info.vacants)} vacants probables · calculé le ${fmtDate(info.genere)}` : "";
+    fillCommunes(); closeDetail(); rebuild();
+    if (F.commune) fitCommune(); else if (fit) fitDep();
+  }catch(e){
+    if (seq === depSeq) $("#dep-info").textContent = "Impossible d'ouvrir ce département. Rechargez la page.";
+  }
+}
+function start(index){
+  D.genere = index.genere||"";
+  if (index.departements){
+    D.deps = index.departements.slice().sort((a,b)=>a.code.localeCompare(b.code));
+    D.proc = index.procedures||[];
+  } else {   // ancien format : un seul département
+    D.deps = []; D.dep = "13"; D.vac = index.vacants||[]; D.proc = index.procedures||[]; D.permis = index.permis||[];
+  }
+  const sel = $("#f-dep");
+  sel.innerHTML = D.deps.map(x=>`<option value="${esc(x.code)}">${esc(x.code)} – ${esc(x.nom)}</option>`).join("");
+  sel.disabled = D.deps.length < 2;
+  sel.addEventListener("change", e=>{ F.commune=""; store.set("atlas-filtres", JSON.stringify(F)); loadDep(e.target.value, true); });
   $("#f-ptype").insertAdjacentHTML("beforeend", PTYPES.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join(""));
   syncInputs();
   const hint=document.querySelector("#f-reset + .hint");
-  if (hint) hint.textContent = "Les filtres s'appliquent à toutes les couches : un point sans l'information filtrée est masqué. Surface : celle du local, d'après les DPE tertiaires de l'ADEME, sinon la surface vendue à la même adresse ; pour les permis, la surface de commerce autorisée.";
+  if (hint) hint.textContent = "Les filtres s'appliquent à toutes les couches : un point sans l'information filtrée est masqué. Vacants et permis : département choisi ; commerces en procédure : toute la France. Surface : celle du local, d'après les DPE tertiaires de l'ADEME, sinon la surface vendue à la même adresse ; pour les permis, la surface de commerce autorisée.";
   $("#meta").innerHTML = D.genere ? `Données du<br>${fmtDate(D.genere)}` : "";
   $("#login").hidden=true; $("#panel").hidden=false;
   if (window.innerWidth<760){ $("#panel").classList.add("collapsed"); $("#sheetToggle").textContent="Filtres et liste"; $("#sheetToggle").setAttribute("aria-expanded","false"); }
   ["vac","proc","permis"].forEach(k=>{ if($("#L-"+k).checked) G[k].addTo(map); });
-  rebuild();
-  if (F.commune) fitCommune();
+  if (D.deps.length){
+    const saved = store.get("atlas-dep");
+    const code = D.deps.some(x=>x.code===saved) ? saved : D.deps.some(x=>x.code==="13") ? "13" : D.deps[0].code;
+    sel.value = code;
+    $("#dep-info").textContent = `${D.deps.length} département${D.deps.length>1?"s":""} sur 96 disponibles`;
+    rebuild(); loadDep(code, true);
+  } else {
+    fillCommunes(); rebuild(); if (F.commune) fitCommune();
+  }
 }
 $("#loginForm").addEventListener("submit", async e=>{
   e.preventDefault(); const pw=$("#pw").value; if(!pw) return;
   $("#loginBtn").disabled=true; $("#loginErr").textContent="Ouverture…";
   try{
-    const data=await decrypt(pw);
+    const data=await decrypt(pw); PW=pw;
     if ($("#remember").checked) store.set("atlas-mdp", pw); else store.del("atlas-mdp");
     $("#loginErr").textContent=""; start(data);
   }catch(err){
@@ -292,7 +356,7 @@ $("#loginForm").addEventListener("submit", async e=>{
 });
 (async()=>{
   const pw=store.get("atlas-mdp");
-  if (pw){ try{ start(await decrypt(pw)); return; }catch(e){ store.del("atlas-mdp"); } }
+  if (pw){ try{ const data=await decrypt(pw); PW=pw; start(data); return; }catch(e){ store.del("atlas-mdp"); } }
   $("#pw").focus();
 })();
 })();

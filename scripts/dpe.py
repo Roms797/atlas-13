@@ -1,7 +1,7 @@
 """Surface des locaux tertiaires d'après les DPE publiés par l'ADEME.
 
 Deux jeux sont fusionnés : les DPE tertiaires récents (depuis juillet 2021) et l'ancien jeu (2013-2021).
-Appelé par pipeline.py : dpe_tertiaire(e, P) où P est le module pipeline (fonctions log, keys, sv, S, DEP).
+Appelé par pipeline.py pour chaque département : dpe_tertiaire(e, P) où P est le module pipeline (log, keys, sv, S, DEP, STATS).
 Renvoie deux index adresse -> liste de {m2, date, activite}.
 """
 import json, re
@@ -41,6 +41,9 @@ def _pick(fields, *pats):
             if re.search(p, k, re.I): return k
     return None
 
+_JEUX = None   # [(api, champs)] des jeux DPE tertiaires, cherchés une seule fois par passage
+_DIT = set()   # jeux dont on a déjà journalisé les champs
+
 def _read(P, api, fields):
     k = {"dep": _pick(fields, r"^code_departement_ban$", r"^code_departement$"),
          "cp": _pick(fields, r"^code_postal_ban$", r"^code_postal$", r"code_postal"),
@@ -53,7 +56,8 @@ def _read(P, api, fields):
     surfs = [f for f in ("surface_utile", "surface_commerciale_contractuelle", "surface_thermique_lot", "shon") if f in fields]
     surfs += [f for f in fields if re.search(r"^surface_(utile|tertiaire|totale|chauffee|shab)", f) and f not in surfs]
     k["insee"] = inseef
-    P.log(f"DPE {api.rsplit('/', 1)[-1]} : champs retenus {json.dumps(k)} ; surfaces {surfs}")
+    if api not in _DIT:
+        _DIT.add(api); P.log(f"DPE {api.rsplit('/', 1)[-1]} : champs retenus {json.dumps(k)} ; surfaces {surfs}")
     if not surfs or not (k["adr"] or k["rue"]): return k, surfs, []
     sel = ",".join([v for n, v in k.items() if v and n != "insee"] + inseef + surfs)
     qs = f'{k["dep"]}:"{P.DEP}"' if k["dep"] else f'{k["cp"]}:{P.DEP}*'
@@ -63,19 +67,20 @@ def _read(P, api, fields):
         if not isinstance(j, dict): break
         rows += j.get("results") or []
         url, params = j.get("next"), None
-    P.log(f"DPE {api.rsplit('/', 1)[-1]} : {len(rows):,} diagnostics dans le {P.DEP}")
     return k, surfs, rows
 
 def dpe_tertiaire(e, P):
     sv = lambda x: P.sv(str(x)) if x is not None else ""
     cp_insee = e.dropna(subset=["cp", "insee"]).groupby("cp")["insee"].agg(lambda s: s.mode().iat[0]).to_dict()
+    global _JEUX
+    if _JEUX is None:
+        _JEUX, deja = [], set()
+        for ds in _datasets(P):
+            api = f"{BASE}/{ds}"
+            real, fields = _fields(P, api)
+            if fields and real not in deja: deja.add(real); _JEUX.append((api, fields))
     by1, by2, lus, stats = {}, {}, 0, {"retenus": 0, "sans_surface": 0, "sans_adresse": 0}
-    deja = set()
-    for ds in _datasets(P):
-        api = f"{BASE}/{ds}"
-        real, fields = _fields(P, api)
-        if not fields or real in deja: continue
-        deja.add(real)
+    for api, fields in _JEUX:
         k, surfs, rows = _read(P, api, fields)
         lus += len(rows)
         for row in rows:
@@ -98,6 +103,6 @@ def dpe_tertiaire(e, P):
             rec = {"m2": round(m2), "date": sv(row.get(k["date"]))[:10] if k["date"] else "",
                    "activite": sv(row.get(k["act"])) if k["act"] else ""}
             by1.setdefault(k1, []).append(rec); by2.setdefault(k2, []).append(rec)
-    if not lus: raise RuntimeError("aucun jeu DPE tertiaire lisible")
-    P.log(f"DPE tertiaires lus : {lus:,} ; {json.dumps(stats)} ; adresses du {P.DEP} avec une surface de local : {len(by1):,}")
+    if not _JEUX: raise RuntimeError("aucun jeu DPE tertiaire lisible")
+    P.STATS.update(dpe_lus=lus, dpe_adresses=len(by1), dpe_sans_adresse=stats["sans_adresse"])
     return by1, by2
